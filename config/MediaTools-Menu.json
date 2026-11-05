@@ -93,6 +93,12 @@
       "coversVerb": "SmartCutCollect",
       "command": "\"E:\\Compilers\\miniconda\\envs\\smartcut-cases\\python.exe\" \"D:\\Users\\joty79\\scripts\\SmartCutCases\\smartcut_cases.py\" collect --out \"E:\\SmartCut samples\" --pause \"%V\""
     },
+    "remux-mp4": {
+      "label": "Remux to MP4",
+      "icon": "repair",
+      "coversVerb": "RemuxToMp4Verified",
+      "command": "wt.exe -- pwsh.exe -NoProfile -ExecutionPolicy Bypass -File \"D:\\Users\\joty79\\scripts\\encode\\Video\\Remux-ToMp4.ps1\" -InputFile \"%1\" -PauseAtEnd"
+    },
     "remux-mkv-mp4": {
       "label": "Remux to MP4 (Safe Mode)",
       "icon": "repair",
@@ -275,9 +281,16 @@
       { "id": "90_AddVideoFile", "separatorBefore": true, "actions": ["add-video-file"] },
       { "id": "91_AddAudioFile", "actions": ["add-audio-file"] }
     ],
+    "video-remux": [
+      { "id": "01_Inspect", "actions": ["inspect-file"] },
+      { "id": "10_Video", "label": "Video", "icon": "video", "actions": ["encode-video-file", "remux-mp4", "sample-twin-file", "smartcut-scan-file"] },
+      { "id": "20_Audio", "label": "Audio", "icon": "audio", "actions": ["audio-file"] },
+      { "id": "90_AddVideoFile", "separatorBefore": true, "actions": ["add-video-file"] },
+      { "id": "91_AddAudioFile", "actions": ["add-audio-file"] }
+    ],
     "mp4": [
       { "id": "01_Inspect", "actions": ["inspect-file"] },
-      { "id": "10_Video", "label": "Video", "icon": "video", "actions": ["encode-video-file", "merge-mp4-srt", "recover-incomplete-mp4", "diagnose-repair-mp4", "sample-twin-file", "smartcut-scan-file"] },
+      { "id": "10_Video", "label": "Video", "icon": "video", "actions": ["encode-video-file", "remux-mp4", "merge-mp4-srt", "recover-incomplete-mp4", "diagnose-repair-mp4", "sample-twin-file", "smartcut-scan-file"] },
       { "id": "20_Audio", "label": "Audio", "icon": "audio", "actions": ["audio-file", "replace-audio-mp4"] },
       { "id": "90_AddVideoFile", "separatorBefore": true, "actions": ["add-video-file"] },
       { "id": "91_AddAudioFile", "actions": ["add-audio-file"] }
@@ -292,7 +305,7 @@
     ],
     "ts": [
       { "id": "01_Inspect", "actions": ["inspect-file"] },
-      { "id": "10_Video", "label": "Video", "icon": "video", "actions": ["encode-video-file", "analyze-ts-file", "fix-ts-file", "sample-twin-file", "smartcut-scan-file"] },
+      { "id": "10_Video", "label": "Video", "icon": "video", "actions": ["encode-video-file", "remux-mp4", "analyze-ts-file", "fix-ts-file", "sample-twin-file", "smartcut-scan-file"] },
       { "id": "20_Audio", "label": "Audio", "icon": "audio", "actions": ["audio-file"] },
       { "id": "90_AddVideoFile", "separatorBefore": true, "actions": ["add-video-file"] },
       { "id": "91_AddAudioFile", "actions": ["add-audio-file"] }
@@ -341,7 +354,8 @@
   },
   "bindings": [
     { "hive": "HKLM", "targetType": "Extension", "targets": [".aac", ".ac3", ".dts", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".wma"], "profile": "audio" },
-    { "hive": "HKLM", "targetType": "Extension", "targets": [".avi", ".flv", ".m2ts", ".mov", ".mpeg", ".mpg", ".vob", ".webm"], "profile": "video-common" },
+    { "hive": "HKLM", "targetType": "Extension", "targets": [".flv", ".mpeg", ".mpg", ".vob", ".webm"], "profile": "video-common" },
+    { "hive": "HKLM", "targetType": "Extension", "targets": [".avi", ".m2ts", ".m4v", ".mov", ".mts"], "profile": "video-remux" },
     { "hive": "HKLM", "targetType": "Extension", "targets": [".mp4"], "profile": "mp4" },
     { "hive": "HKLM", "targetType": "Extension", "targets": [".mkv"], "profile": "mkv" },
     { "hive": "HKLM", "targetType": "Extension", "targets": [".ts"], "profile": "ts" },
