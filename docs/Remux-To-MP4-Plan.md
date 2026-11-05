@@ -119,6 +119,15 @@ dispatcher; private worker settings (the spike proved Avidemux writes prefs, `la
 the record in the GUI store; mandatory full plan binding (drops, language/disposition, configuration); box
 refresh/probe suspended in CLI mode, writer extracted; explicit ownership; unknown dialogs fail closed.
 
+### Phase 1 result (2026-11-05): built, reviewed, published, not installed
+
+Avidemux build `hybrid83-ff902-remux-cli` (`claude/remux-cli-p1` `6cb1f5d03`, on the installed avi-output-v3) is
+published in the Time Machine; the dispatcher is `Video\Remux-ToMp4.ps1` + `Video\lib\RemuxEngine.ps1` (the MKV
+entry keeps `RemuxToMP4.ps1`; the new script name avoids touching it). Sol: plan, spike and two phase-1 rounds, all
+findings fixed. Contract, tests and limits: `Z:\ChatGPT\Avidemux\remux-cli-20261105\PHASE1-RESULTS.md`.
+Remaining steps: John installs the build (Time Machine); then the menu `.reg` is imported (HKLM, elevated) and a
+smoke test runs with the real defaults; then phase 2 (MKV).
+
 ## Tests (beyond reusing the 54 GUI Remux cases through the CLI where they apply)
 
 Plan/run mismatch (source touched, other build, changed streams); GUI and CLI on one source
