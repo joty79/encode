@@ -131,7 +131,7 @@
       "lifecycle": "production-cascade",
       "plannedDisposition": "production-cascade",
       "hivePolicy": "explicit-mixed",
-      "expectedDefinitionCount": 34
+      "expectedDefinitionCount": 36
     },
     {
       "sourceFile": "Video/Merge-MP4-SRT.reg",
