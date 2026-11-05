@@ -32,15 +32,6 @@ function Test-RemuxEngineCapable([string]$Exe) {
     return [Text.Encoding]::Latin1.GetString($bytes).Contains('ADM_REMUX_CLI')
 }
 
-function Get-RemuxBuildName([string]$ExeSha, [string]$BuildsJson) {
-    try {
-        if (-not $BuildsJson -or -not (Test-Path -LiteralPath $BuildsJson)) { return $null }
-        $b = (Get-Content -Raw -LiteralPath $BuildsJson | ConvertFrom-Json).builds | Where-Object { $_.sha256 -and $_.sha256.ToLowerInvariant() -eq $ExeSha } | Select-Object -Last 1
-        if ($b) { return $b.id }
-    } catch {}
-    return $null
-}
-
 # The one-at-a-time lock of the runtime (its settings folder is shared): $null when not taken within $TimeoutMs.
 function Enter-RemuxRuntimeLock([int]$TimeoutMs) {
     $m = [System.Threading.Mutex]::new($false, $script:RemuxRuntimeMutexName)
@@ -50,61 +41,75 @@ function Enter-RemuxRuntimeLock([int]$TimeoutMs) {
 }
 function Exit-RemuxRuntimeLock($Mutex) { if ($Mutex) { try { $Mutex.ReleaseMutex() } catch {}; $Mutex.Dispose() } }
 
-# A private, checked copy of the installed Avidemux. Returns @{ Dir; Exe; ExeSha; Created; Problem }.
-# Valid when every payload file of the installed folder has the size and time recorded in its manifest, the runtime has
-# exactly those files with those sizes, and both avidemux.exe hash as recorded. Otherwise it is rebuilt: copied, then
-# every file hashed on both sides.
+# Relative path (lower case, '/') -> SHA-256 of every payload file; and its digest as versions\Payload.ps1 computes it
+# (the "payload_digest" of a published build in builds.json).
+function Get-RemuxInventory([string]$Dir) {
+    $inv = @{}
+    foreach ($f in Get-RemuxPackageFiles $Dir) { $inv[($f.Rel -replace '\\', '/').ToLowerInvariant()] = Get-RemuxFileSha $f.Item.FullName }
+    return $inv
+}
+function Get-RemuxInventoryDigest([hashtable]$Inv) {
+    [string[]]$keys = @($Inv.Keys); [Array]::Sort($keys, [StringComparer]::Ordinal)
+    $text = -join ($keys | ForEach-Object { "$_`t$($Inv[$_])`n" })
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))).ToLowerInvariant()
+}
+function Test-RemuxInventoryEqual([hashtable]$A, [hashtable]$B) {
+    if ($A.Count -ne $B.Count) { return $false }
+    foreach ($k in $A.Keys) { if (-not $B.ContainsKey($k) -or $B[$k] -ne $A[$k]) { return $false } }
+    return $true
+}
+
+# A private, checked copy of the installed Avidemux. Returns @{ Dir; Exe; ExeSha; Build; Created; Problem }.
+# Every use: the installed folder is hashed file by file and must be exactly the published build its avidemux.exe names in
+# builds.json (payload_digest); the runtime is hashed too and must equal it, otherwise it is copied again.
 function Initialize-RemuxRuntime {
-    param([Parameter(Mandatory)][string]$InstalledDir, [Parameter(Mandatory)][string]$RuntimeRoot, [scriptblock]$OnStatus)
-    $result = @{ Dir = $null; Exe = $null; ExeSha = $null; Created = $false; Problem = $null }
+    param([Parameter(Mandatory)][string]$InstalledDir, [Parameter(Mandatory)][string]$RuntimeRoot, [Parameter(Mandatory)][string]$BuildsJson,
+          [scriptblock]$OnStatus)
+    $result = @{ Dir = $null; Exe = $null; ExeSha = $null; Build = $null; Created = $false; Problem = $null }
     $installedExe = Join-Path $InstalledDir 'avidemux.exe'
     if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) { $result.Problem = "Avidemux is not installed in $InstalledDir."; return $result }
     if (-not (Test-RemuxEngineCapable $installedExe)) {
         $result.Problem = "The installed Avidemux ($InstalledDir) has no headless remux yet. Install a build that has it (Time Machine)."
         return $result
     }
-    $exeSha = Get-RemuxFileSha $installedExe
+    $installed = Get-RemuxInventory $InstalledDir
+    $exeSha = $installed['avidemux.exe']
+    foreach ($f in 'ffmpeg.exe', 'ffprobe.exe') { if (-not $installed.ContainsKey($f)) { $result.Problem = "$f is missing in $InstalledDir."; return $result } }
+    # The installed folder must be a published build, byte for byte.
+    if (-not (Test-Path -LiteralPath $BuildsJson)) { $result.Problem = "The build list is not reachable ($BuildsJson), so the installed Avidemux cannot be checked."; return $result }
+    $entry = (Get-Content -Raw -LiteralPath $BuildsJson | ConvertFrom-Json).builds | Where-Object { $_.PSObject.Properties['sha256'] -and $_.sha256 -and $_.sha256.ToLowerInvariant() -eq $exeSha } | Select-Object -Last 1
+    if (-not $entry) { $result.Problem = "The installed avidemux.exe ($($exeSha.Substring(0, 12))) is not a published build in $BuildsJson."; return $result }
+    $digest = Get-RemuxInventoryDigest $installed
+    if (-not $entry.PSObject.Properties['payload_digest'] -or $entry.payload_digest -ne $digest) {
+        $result.Problem = "The installed Avidemux folder differs from the published build $($entry.id) (payload digest), so it is not used."
+        return $result
+    }
+    $result.Build = $entry.id
     $dir = Join-Path $RuntimeRoot $exeSha.Substring(0, 16)
     $manifestPath = Join-Path $dir 'runtime-manifest.json'
-    $installed = @(Get-RemuxPackageFiles $InstalledDir)
-    foreach ($f in 'ffmpeg.exe', 'ffprobe.exe') {
-        if (-not ($installed | Where-Object Rel -ieq $f)) { $result.Problem = "$f is missing in $InstalledDir."; return $result }
-    }
     $valid = $false
     if (Test-Path -LiteralPath $manifestPath) {
         try {
             $m = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json -AsHashtable
-            $valid = $m.version -eq 1 -and $m.exeSha256 -eq $exeSha -and $m.files.Count -eq $installed.Count
-            if ($valid) {
-                foreach ($f in $installed) {
-                    $e = $m.files[$f.Rel.ToLowerInvariant()]
-                    $r = Join-Path $dir $f.Rel
-                    if (-not $e -or $e.size -ne $f.Item.Length -or $e.mtime -ne $f.Item.LastWriteTimeUtc.Ticks -or
-                        -not (Test-Path -LiteralPath $r -PathType Leaf) -or (Get-Item -LiteralPath $r).Length -ne $f.Item.Length) { $valid = $false; break }
-                }
-            }
-            if ($valid) {
-                $runtimeFiles = @(Get-RemuxPackageFiles $dir)
-                $valid = $runtimeFiles.Count -eq $installed.Count -and (Get-RemuxFileSha (Join-Path $dir 'avidemux.exe')) -eq $exeSha
-            }
+            $valid = $m.version -eq 2 -and $m.digest -eq $digest -and (Test-RemuxInventoryEqual $installed $m.files) -and
+                (Test-RemuxInventoryEqual $installed (Get-RemuxInventory $dir))
         } catch { $valid = $false }
     }
     if (-not $valid) {
         if ($OnStatus) { & $OnStatus 'Preparing the remux engine (a private copy of the installed Avidemux, once per build)...' }
         if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        $files = [ordered]@{}
-        foreach ($f in $installed) {
+        foreach ($f in Get-RemuxPackageFiles $InstalledDir) {
             $target = Join-Path $dir $f.Rel
             $parent = Split-Path -Parent $target
             if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
             Copy-Item -LiteralPath $f.Item.FullName -Destination $target
-            $a = Get-RemuxFileSha $f.Item.FullName; $b = Get-RemuxFileSha $target
-            if ($a -ne $b) { $result.Problem = "The copy of $($f.Rel) differs from the installed file."; return $result }
-            $files[$f.Rel.ToLowerInvariant()] = @{ size = $f.Item.Length; mtime = $f.Item.LastWriteTimeUtc.Ticks; sha256 = $a }
         }
-        if ($files['avidemux.exe'].sha256 -ne $exeSha) { $result.Problem = 'The installed avidemux.exe changed while it was copied.'; return $result }
-        @{ version = 1; installedDir = $InstalledDir; exeSha256 = $exeSha; created = (Get-Date).ToString('o'); files = $files } |
+        if (-not (Test-RemuxInventoryEqual $installed (Get-RemuxInventory $dir))) {
+            $result.Problem = 'The private copy of Avidemux does not match the installed folder (it changed while it was copied?).'
+            return $result
+        }
+        @{ version = 2; build = $entry.id; installedDir = $InstalledDir; digest = $digest; created = (Get-Date).ToString('o'); files = $installed } |
             ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding utf8
         $result.Created = $true
     }
@@ -170,6 +175,12 @@ function Invoke-RemuxEngine {
     if (Test-Path -LiteralPath $req.out) {
         try { $report = Get-Content -Raw -LiteralPath $req.out | ConvertFrom-Json } catch { $problem = "The engine's report could not be read: $($_.Exception.Message)" }
         if ($report -and $report.id -ne $id) { $report = $null; $problem = 'The report belongs to another request.' }
+        if ($report) {
+            $expected = @{ plan = 0; published = 0; refused = 1; failed = 1; cancelled = 2; error = 3 }
+            $o = if ($report.PSObject.Properties['outcome']) { [string]$report.outcome } else { '' }
+            if ($report.version -ne 1 -or -not $expected.ContainsKey($o)) { $problem = "The engine's report is not one this script reads (version $($report.version), outcome '$o')."; $report = $null }
+            elseif ($expected[$o] -ne $p.ExitCode) { $problem = "The engine said '$o' but exited with code $($p.ExitCode); its result is not trusted."; $report = $null }
+        }
     }
     if (-not $report -and -not $problem) {
         $why = ($errTask.Result -split "`n" | Where-Object { $_ -match 'remuxCli' } | Select-Object -First 1)
@@ -179,7 +190,7 @@ function Invoke-RemuxEngine {
     $leftovers = @()
     if (-not $report) {
         $src = Get-Item -LiteralPath $File
-        $leftovers = @(Get-ChildItem -LiteralPath $src.DirectoryName -Filter "$($src.BaseName).smartcut-tmp-*" -File -ErrorAction SilentlyContinue |
+        $leftovers = @(Get-ChildItem -LiteralPath $src.DirectoryName -Filter "$($src.Name).smartcut-tmp-*" -File -ErrorAction SilentlyContinue |
             Where-Object { $_.CreationTime -ge $started.AddSeconds(-2) } | ForEach-Object FullName)
     }
     return @{ ExitCode = $p.ExitCode; Report = $report; Problem = $problem; Leftovers = $leftovers; WorkDir = $dir }

@@ -73,10 +73,9 @@ function Invoke-RemuxMain {
         Write-Host 'Waiting for another remux to finish...' -ForegroundColor Yellow
         $script:Lock = Enter-RemuxRuntimeLock -1
     }
-    $rt = Initialize-RemuxRuntime -InstalledDir $InstalledDir -RuntimeRoot $RuntimeRoot -OnStatus { param($m) Write-Host $m -ForegroundColor Yellow }
+    $rt = Initialize-RemuxRuntime -InstalledDir $InstalledDir -RuntimeRoot $RuntimeRoot -BuildsJson $BuildsJson -OnStatus { param($m) Write-Host $m -ForegroundColor Yellow }
     if ($rt.Problem) { Stop-WithError $rt.Problem 3; return }
-    $build = Get-RemuxBuildName $rt.ExeSha $BuildsJson
-    Write-Line 'Engine' ("Avidemux {0}" -f $(if ($build) { $build } else { "(avidemux.exe $($rt.ExeSha.Substring(0, 12)))" }))
+    Write-Line 'Engine' "Avidemux $($rt.Build) (checked against its published files)"
     $store = if ((Test-Path -LiteralPath (Split-Path -Parent $RecordStore))) { $RecordStore } else { $null }
     $script:Work = $work = Join-Path ([IO.Path]::GetTempPath()) ('MediaTools-Remux-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -84,7 +83,7 @@ function Invoke-RemuxMain {
     Write-Host 'Reading the file...' -ForegroundColor DarkGray
     $plan = Invoke-RemuxEngine -Runtime $rt -Mode plan -File $source -WorkDir $work -RecordStore $store
     $r = $plan.Report
-    if (-not $r) { Stop-WithError $plan.Problem 3; return }
+    if (-not $r) { Stop-WithError $plan.Problem 3; Write-Host "Diagnostics kept in $work" -ForegroundColor DarkGray; $script:Work = $null; return }
     if ($r.outcome -eq 'error') { Stop-WithError $r.why 3; return }
     $props = $r.PSObject.Properties
     if ($props['container'] -and $r.container) {
@@ -147,9 +146,16 @@ function Invoke-RemuxMain {
     $o = $run.Report
     if (-not $o) {
         Stop-WithError $run.Problem 3
+        if (Test-Path -LiteralPath $r.plan.target) { Write-Host "An MP4 may have been made, but its check result is unknown: $($r.plan.target)" -ForegroundColor Yellow }
         foreach ($f in $run.Leftovers) { Write-Host "Left behind (remove it if you do not need it): $f" -ForegroundColor Yellow }
+        Write-Host "Diagnostics kept in $work" -ForegroundColor DarkGray; $script:Work = $null
         return
     }
+    # Everything the engine could not clean or keep as asked, shown whatever the outcome.
+    $notes = @()
+    if ($o.PSObject.Properties['problem'] -and $o.problem) { $notes += "Problem: $($o.problem)" }
+    if ($o.PSObject.Properties['orphansKept'] -and $o.orphansKept) { $notes += 'Could not remove: ' + ((@($o.orphansKept)) -join '; ') }
+    if ($o.PSObject.Properties['leftover'] -and $o.leftover) { $notes += "Could not remove: $($o.leftover)" }
     $op = $o.PSObject.Properties
     switch ($o.outcome) {
         'published' {
@@ -161,17 +167,20 @@ function Invoke-RemuxMain {
             if ($op['gapsKept'] -and $o.gapsKept -gt 0) { Write-Line 'Note' "$($o.gapsKept) gap(s) of the original are kept (lost packets in the source, not a new problem)." DarkCyan }
             if ($op['warning'] -and $o.warning) { Write-Line 'Warning' $o.warning Yellow }
             if ($op['orphansRemoved'] -and $o.orphansRemoved) { Write-Line 'Removed' ((@($o.orphansRemoved)) -join '; ') }
+            if ($op['recordSaved'] -and -not $o.recordSaved) { Write-Line 'Warning' 'The MP4 is checked, but Avidemux could not record it (it will not show "MP4 copy exists").' Yellow }
+            foreach ($n in $notes) { Write-Line 'Warning' $n Yellow }
             Write-Line 'Source' 'Unchanged.'
         }
         'cancelled' {
             Write-Host "Cancelled: $($o.why)" -ForegroundColor Yellow
-            Write-Host $(if ($op['leftover'] -and $o.leftover) { "Could not remove: $($o.leftover)" } else { 'Nothing was left behind; the original is untouched.' }) -ForegroundColor Gray
+            foreach ($n in $notes) { Write-Host $n -ForegroundColor Yellow }
+            Write-Host $(if ($notes) { 'The original is untouched.' } else { 'Nothing was left behind; the original is untouched.' }) -ForegroundColor Gray
             $script:ExitCode = 2
         }
         default {
             Write-Host "FAILED: $($o.why)" -ForegroundColor Red
-            if ($op['leftover'] -and $o.leftover) { Write-Host "Could not remove: $($o.leftover)" -ForegroundColor Yellow }
-            else { Write-Host 'The partial MP4 was removed; the original is untouched.' -ForegroundColor Gray }
+            foreach ($n in $notes) { Write-Host $n -ForegroundColor Yellow }
+            Write-Host $(if ($notes) { 'The original is untouched.' } else { 'The partial MP4 was removed; the original is untouched.' }) -ForegroundColor Gray
             if ($op['report'] -and $o.report) { $o.report | Set-Content -LiteralPath (Join-Path $work 'remux-report.txt'); Write-Host "Details: $(Join-Path $work 'remux-report.txt')" -ForegroundColor DarkGray; $script:Work = $null }
             $script:ExitCode = 1
         }
