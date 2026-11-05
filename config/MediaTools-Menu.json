@@ -91,7 +91,7 @@
       "label": "Collect Smart Cut samples",
       "icon": "smartcut",
       "coversVerb": "SmartCutCollect",
-      "command": "\"E:\\Compilers\\miniconda\\envs\\smartcut-cases\\python.exe\" \"D:\\Users\\joty79\\scripts\\SmartCutCases\\smartcut_cases.py\" collect --out \"Z:\\SmartCut samples\" --pause \"%V\""
+      "command": "\"E:\\Compilers\\miniconda\\envs\\smartcut-cases\\python.exe\" \"D:\\Users\\joty79\\scripts\\SmartCutCases\\smartcut_cases.py\" collect --out \"E:\\SmartCut samples\" --pause \"%V\""
     },
     "remux-mkv-mp4": {
       "label": "Remux to MP4 (Safe Mode)",
