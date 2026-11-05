@@ -105,6 +105,20 @@ runtime: say so, write nothing. No ffmpeg fallback.
    (Avidemux cannot open it): VOP times from the headers; constant step → copy at that
    rate; any gap (the sample's missing slot at 4.8 s) → refused until an exact-times writer exists.
 
+### Phase 0 result (2026-11-05): gate passed
+
+Spike `claude/remux-cli` `0c8b4fc54` (Avidemux worktree `/home/joty79/avidemux-claude-remuxcli`, not installed):
+`ADM_REMUX_CLI=<request.json>` on the normal `avidemux.exe`, offscreen. B-frame AVI (381 MB) published by the
+hybrid path with the verifier passing; cancel during picture copy / ffmpeg copy / parent gone left nothing; stale
+plan refused; GUI shows the CLI's record; the GUI box's MP4 is byte-identical to the CLI's. Details and raw reports:
+`Z:\ChatGPT\Avidemux\remux-cli-20261105\SPIKE-RESULTS.md`.
+
+Sol approved the gate; **phase 1 acceptance criteria** from that review: cancel with no blind spots (async probe,
+checkpoints, repeated Stop); report written or failure reported, real exit code, request id checked by the
+dispatcher; private worker settings (the spike proved Avidemux writes prefs, `lastEdit.py`, index state) with only
+the record in the GUI store; mandatory full plan binding (drops, language/disposition, configuration); box
+refresh/probe suspended in CLI mode, writer extracted; explicit ownership; unknown dialogs fail closed.
+
 ## Tests (beyond reusing the 54 GUI Remux cases through the CLI where they apply)
 
 Plan/run mismatch (source touched, other build, changed streams); GUI and CLI on one source
