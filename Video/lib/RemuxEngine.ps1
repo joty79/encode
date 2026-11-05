@@ -77,11 +77,13 @@ function Initialize-RemuxRuntime {
     foreach ($f in 'ffmpeg.exe', 'ffprobe.exe') { if (-not $installed.ContainsKey($f)) { $result.Problem = "$f is missing in $InstalledDir."; return $result } }
     # The installed folder must be a published build, byte for byte.
     if (-not (Test-Path -LiteralPath $BuildsJson)) { $result.Problem = "The build list is not reachable ($BuildsJson), so the installed Avidemux cannot be checked."; return $result }
-    $entry = (Get-Content -Raw -LiteralPath $BuildsJson | ConvertFrom-Json).builds | Where-Object { $_.PSObject.Properties['sha256'] -and $_.sha256 -and $_.sha256.ToLowerInvariant() -eq $exeSha } | Select-Object -Last 1
-    if (-not $entry) { $result.Problem = "The installed avidemux.exe ($($exeSha.Substring(0, 12))) is not a published build in $BuildsJson."; return $result }
+    # Matched by exe hash AND payload digest: helper-only builds share an avidemux.exe but not their payload.
     $digest = Get-RemuxInventoryDigest $installed
-    if (-not $entry.PSObject.Properties['payload_digest'] -or $entry.payload_digest -ne $digest) {
-        $result.Problem = "The installed Avidemux folder differs from the published build $($entry.id) (payload digest), so it is not used."
+    $sameExe = @((Get-Content -Raw -LiteralPath $BuildsJson | ConvertFrom-Json).builds | Where-Object { $_.PSObject.Properties['sha256'] -and $_.sha256 -and $_.sha256.ToLowerInvariant() -eq $exeSha })
+    if (-not $sameExe) { $result.Problem = "The installed avidemux.exe ($($exeSha.Substring(0, 12))) is not a published build in $BuildsJson."; return $result }
+    $entry = $sameExe | Where-Object { $_.PSObject.Properties['payload_digest'] -and $_.payload_digest -eq $digest } | Select-Object -Last 1
+    if (-not $entry) {
+        $result.Problem = "The installed Avidemux folder differs from every published build with this avidemux.exe ($((@($sameExe | ForEach-Object id)) -join ', ')), so it is not used."
         return $result
     }
     $result.Build = $entry.id
