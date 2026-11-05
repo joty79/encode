@@ -119,6 +119,12 @@ dispatcher; private worker settings (the spike proved Avidemux writes prefs, `la
 the record in the GUI store; mandatory full plan binding (drops, language/disposition, configuration); box
 refresh/probe suspended in CLI mode, writer extracted; explicit ownership; unknown dialogs fail closed.
 
+### Decision (John, 2026-11-05): remux only for Smart Cut on the PC
+
+John does not need MP4 for other devices; the remux matters only where Smart Cut cannot read a file as it is
+(H.264/HEVC in AVI, HEVC in MOV/M4V/TS), which phase 1 covers. Phase 2 (MKV, other codecs) and phase 3 (DivX/Xvid
+AVI, raw streams) are on hold: Smart Cut already reads MKV and DivX/Xvid AVI directly.
+
 ### Phase 1 result (2026-11-05): built, reviewed, published, not installed
 
 Avidemux build `hybrid83-ff902-remux-cli` (`claude/remux-cli-p1` `6cb1f5d03`, on the installed avi-output-v3) is
