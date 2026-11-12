@@ -81,27 +81,12 @@ pwsh -File '.\tools\New-MediaToolsMenu.ps1'
 
 Για terminal χρήση, τρέξε πρώτα ένα script με `-?` ή άνοιξέ το για να ελέγξεις parameters και hardcoded paths.
 
-Παράδειγμα 1: Προληπτικός έλεγχος των επιθυμητών σημείων κοπής πριν από το save (τρέχει ακαριαία):
-```powershell
-Set-Location 'D:\Users\joty79\scripts\encode'
-pwsh -File '.\Video\Detect-BadCuts.ps1' -Path 'C:\Path\To\source_video.mp4' -Cuts "01:47", "02:12", "05:56"
-```
+Έλεγχοι σημείων κοπής, full decode και γρήγοροι έλεγχοι integrity γίνονται πλέον
+στο Smart Cut Cases (`--deep`, `--timing full`) και στο Check Smart Cut του Avidemux.
+Τα `Detect-BadCuts.ps1` και `Verify-VideoIntegrity.ps1` αποσύρθηκαν στις 2026-11-12
+(υπάρχουν στο git history).
 
-Παράδειγμα 2: Full decode του αποθηκευμένου αρχείου με χρήση GPU για decode errors. Οι scene transitions σε non-keyframes αναφέρονται μόνο πληροφοριακά και δεν αποδεικνύουν από μόνες τους κακό edit:
-```powershell
-pwsh -File '.\Video\Detect-BadCuts.ps1' -Path 'C:\Path\To\saved_video.mp4' -UseGPU
-```
-
-Παράδειγμα 3: Έλεγχος κοντέινερ, packet/NAL structure και μεγάλων timestamp gaps χωρίς αποκωδικοποίηση. Χρειάζεται `ffmpeg` και `ffprobe`. Δεν αντικαθιστά full decode ή έλεγχο lip-sync:
-```powershell
-pwsh -File '.\Video\Verify-VideoIntegrity.ps1' -Path 'C:\Path\To\video.mp4'
-```
-
-Exit codes: `0` = δεν εντοπίστηκε πρόβλημα στους συγκεκριμένους ελέγχους,
-`2` = packet corruption, `3` = χρειάζεται έλεγχος timeline, `1` = αποτυχία εκτέλεσης.
-Μεγάλα gaps μπορεί να είναι σκόπιμο VFR· το warning δεν αποδεικνύει χαμένα δεδομένα.
-
-Παράδειγμα 4: Ανίχνευση damaged H.264 ranges και smart repair με re-encode μόνο στα affected patch windows:
+Παράδειγμα 1: Ανίχνευση damaged H.264 ranges και smart repair με re-encode μόνο στα affected patch windows:
 ```powershell
 pwsh -File '.\Video\Repair-DamagedVideo.ps1' -Path 'C:\Path\To\damaged.mp4' -DetectOnly
 pwsh -File '.\Video\Repair-DamagedVideo.ps1' -Path 'C:\Path\To\damaged.mp4' -OutputPath 'C:\Path\To\damaged_fixed.mp4'
@@ -111,7 +96,7 @@ pwsh -File '.\Video\Repair-DamagedVideo.ps1' -Path 'C:\Path\To\damaged.mp4' -Out
 Αν το packet repair περάσει full decode αλλά παραμένουν timeline issues, το output
 διατηρείται και επιστρέφεται `3`. Δεν θεωρείται ότι διορθώθηκαν freezes ή lip-sync.
 
-Παράδειγμα 5: Ανάκτηση H.264 και experimental original AAC από ημιτελές
+Παράδειγμα 2: Ανάκτηση H.264 και experimental original AAC από ημιτελές
 Microsoft-encoder MP4 που σταμάτησε μέσα στο `mdat` πριν γραφτεί το `moov`:
 ```powershell
 pwsh -File '.\Video\Recover-IncompleteMp4.ps1' -Path 'D:\Path\To\unfinished.mp4'
@@ -130,12 +115,11 @@ action `Recover incomplete MP4` μόνο σε `.mp4` files. Χρειάζεται
 per-user verb έκανε enumerate αλλά δεν εμφανίστηκε στο πραγματικό Explorer menu
 αυτού του Windows 11 host.
 
-Παράδειγμα 6: Διάγνωση και no-reencode repair για MPEG-TS timestamp προβλήματα που χαλάνε seekbar ή Avidemux MP4 save:
+Παράδειγμα 3: Διάγνωση και no-reencode repair για MPEG-TS timestamp προβλήματα που χαλάνε seekbar ή Avidemux MP4 save:
 ```powershell
 pwsh -File '.\Video\Repair-TsTimestampRemux.ps1' -Path 'C:\Path\To\source.ts' -AnalyzeOnly
 pwsh -File '.\Video\Repair-TsTimestampRemux.ps1' -Path 'C:\Path\To\source.ts' -SkipInputAnalysis
 pwsh -File '.\Video\Repair-TsTimestampRemux.ps1' -Path 'C:\Path\To\source.ts' -SkipInputAnalysis -DeleteSource
-pwsh -File '.\Video\Repair-Mp4DisguisedTs.ps1' -Path 'C:\Path\To\looks_like_mp4.mp4'
 pwsh -File '.\Video\Repair-TsTimestampRemux.ps1' -Path 'C:\Path\To\Folder' -AnalyzeOnly -MoveProblemFiles
 pwsh -File '.\Video\Repair-TsTimestampRemux.ps1' -Path 'C:\Path\To\Folder' -AnalyzeOnly -ScanWorkers 2
 pwsh -File '.\Video\Repair-TsTimestampRemux.ps1' -Path 'C:\Path\To\Folder' -SkipInputAnalysis
@@ -145,7 +129,7 @@ pwsh -File '.\Video\Repair-TsTimestampRemux.ps1' -Path 'C:\Path\To\Folder' -Skip
 
 Το `Video\Repair-TsTimestampRemux.reg` προσθέτει δύο context-menu actions για `.ts` files: `Analyze TS timestamps` και `Fix TS -> MP4 (No re-encode)`. Τα folder actions εμφανίζονται μόνο με Shift: το `Analyze TS timestamps` μετακινεί problem `.ts` files στο `_TS_TIMESTAMP_PROBLEMS`, ενώ `Fix TS -> MP4 in folder (No re-encode)` επεξεργάζεται τα top-level `.ts` files του φακέλου. Το folder analyze χρησιμοποιεί έως 4 independent whole-file workers by default (`-ScanWorkers 1..4`), αλλά εμφανίζει deterministic filename order και απομονώνει τα per-file failures. Το fix γράφει τα MP4 στο `_TS_FIXED_MP4` με ίδιο basename και `.mp4` extension και κρατά το source `.ts` από προεπιλογή. Διαγραφή γίνεται μόνο με ρητό `-DeleteSource`, μετά από clean timestamp checks και clean FFmpeg verification· το `-NoVerify` δεν μπορεί να συνδυαστεί με διαγραφή. Το analyze flag-άρει backwards/duplicate timestamps, μεγάλα gaps και έντονο video cadence jitter που μπορεί να χαλάσει strict Avidemux direct MP4 save.
 
-Το `Video\Repair-Mp4DisguisedTs.ps1` είναι terminal-only helper για `.mp4` files που στην πραγματικότητα είναι MPEG-TS container. Κάνει πρώτα fast container check, σταματάει αν το αρχείο είναι real MP4, και αν είναι disguised TS τρέχει no-reencode `TS -> MKV -> MP4` repair κρατώντας πάντα το source file. Σε αυτό το mode παραλείπει το `setts` timestamp rewrite by default για να μην αλλοιωθεί η πραγματική διάρκεια.
+Ένα `.mp4` που στην πραγματικότητα είναι MPEG-TS το καλύπτει το **Media Tools → Video → Remux to MP4** (verified remux του Avidemux). Το παλιό `Repair-Mp4DisguisedTs.ps1` αποσύρθηκε στις 2026-11-12.
 
 Το `Video\join-wmv-smart.ps1` χρησιμοποιεί ASFBin για confirmed `.wmv` groups και γράφει `<clicked-base>_joined.wmv`. Το Explorer entry περιορίζεται πλέον σε `.wmv`, αρνείται υπάρχον output και ελέγχει ASFBin/ffprobe result. Η επιλογή των related filenames εξακολουθεί να χρειάζεται ανθρώπινη επιβεβαίωση.
 

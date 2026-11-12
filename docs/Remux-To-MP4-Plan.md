@@ -125,6 +125,14 @@ John does not need MP4 for other devices; the remux matters only where Smart Cut
 (H.264/HEVC in AVI, HEVC in MOV/M4V/TS), which phase 1 covers. Phase 2 (MKV, other codecs) and phase 3 (DivX/Xvid
 AVI, raw streams) are on hold: Smart Cut already reads MKV and DivX/Xvid AVI directly.
 
+### Update (John, 2026-11-12): MP4 for playback too
+
+John sometimes wants an MP4 only for playback, especially from `.ts`, not to cut it. The
+remux entries stay in the menu: `Remux to MP4 (Safe Mode)` stays on `.mkv` (not retired),
+and `Fix TS -> MP4` stays on `.ts` for streams the verified remux refuses (for example
+MPEG-2 TS, which phase 1 does not cover). This reopens the case for phase 2 on a later
+decision; nothing is scheduled.
+
 ### Phase 1 result (2026-11-05): built, reviewed, published, not installed
 
 Avidemux build `hybrid83-ff902-remux-cli` (`claude/remux-cli-p1` `6cb1f5d03`, on the installed avi-output-v3) is

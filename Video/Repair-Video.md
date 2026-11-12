@@ -10,9 +10,8 @@ cases για το εργαλείο. Δεν αντιμετωπίζουμε κάθ
 | Σύμπτωμα / εργασία | Εργαλείο | Τι κάνει και τι δεν κάνει |
 | --- | --- | --- |
 | Δεν ξέρω τι έχει το MP4 | `Repair-Video.ps1` | Αναλύει, προτείνει μόνο αναγνωρισμένη διαδρομή και ζητά επιλογή μέσα στο πρόγραμμα. Άγνωστη βλάβη παραμένει `ManualReview`. |
-| Θέλω γρήγορο έλεγχο | `Verify-VideoIntegrity.ps1` | Ελέγχει container/packets και timeline gaps. Δεν αποκωδικοποιεί όλες τις εικόνες ούτε μετρά lip-sync. |
-| Θέλω να κόψω χωρίς re-encode | `Detect-BadCuts.ps1 -Cuts ...` | Συγκρίνει συγκεκριμένα timestamps με keyframes. Δεν κάνει το cut. Η υπάρχουσα ανοχή είναι 80 ms, άρα δεν αποτελεί εγγύηση ακριβούς frame alignment ή ασφάλειας κάθε GOP. |
-| Θέλω full decode και πληροφορίες scene changes | `Detect-BadCuts.ps1` χωρίς `-Cuts` | Αποκωδικοποιεί με προαιρετικό GPU και δείχνει πρόοδο/diagnostics. Το «live scan» σημαίνει ενημέρωση στο terminal, **δεν περιέχει player ή timeline**. Scene change δεν σημαίνει κατεστραμμένο cut. |
+| Θέλω γρήγορο έλεγχο ή full decode | Smart Cut Cases (`--deep`, `--timing full`) | Βρίσκει damaged packets, χαλασμένο audio και timing gaps. Το `Verify-VideoIntegrity.ps1` αποσύρθηκε (2026-11-12). |
+| Θέλω να κόψω χωρίς re-encode | Avidemux: Check Smart Cut | Ελέγχει τα πραγματικά cuts. Το `Detect-BadCuts.ps1` αποσύρθηκε (2026-11-12). |
 | Έγκυρο index αλλά κατεστραμμένα H.264 packets | `Repair-DamagedVideo.ps1` | Κόβει damaged ranges από A/V και ξανακωδικοποιεί μικρά patches στα όρια. Παραμένει prototype και δεν πρέπει να προηγείται του ελέγχου για shifted data. |
 | Ημιτελές download/recording χωρίς τελικό `moov` | `Recover-IncompleteMp4.ps1` | Εξειδικευμένο recovery για το συγκεκριμένο Microsoft H.264 Encoder layout. Το «Incomplete» περιγράφει το αρχείο εισόδου· δεν σημαίνει απλώς ότι το script είναι ημιτελές. Δεν είναι γενικό repair και το reconstructed AAC χρειάζεται ακρόαση. |
 
@@ -176,8 +175,9 @@ live `.mp4` Media Tools tree αντιστοιχεί στο generated Registry tr
 επιβεβαίωσε λειτουργική εκτέλεση. Οι αλλαγές UI φορτώνονται στην επόμενη εκτέλεση
 από το ίδιο menu action, χωρίς νέο import του `.reg`.
 
-Τα `Repair-DamagedVideo`, `Detect-BadCuts` και `Verify-VideoIntegrity` παραμένουν
-χωρίς δική τους νέα καταχώριση. Πιθανή οργάνωση για επόμενο menu pass:
+Τα `Detect-BadCuts` και `Verify-VideoIntegrity` αποσύρθηκαν στις 2026-11-12
+(Smart Cut Cases και Avidemux τα καλύπτουν). Το `Repair-DamagedVideo` παραμένει
+backend χωρίς δική του καταχώριση. Ιστορική πρόταση για menu pass: Πιθανή οργάνωση για επόμενο menu pass:
 
 - **Check Video Integrity**: γρήγορος έλεγχος.
 - **Advanced → Check Copy Cuts**: χρειάζεται διαδραστική εισαγωγή timestamps.

@@ -4,6 +4,21 @@
 
 This is the operational map for the `Video` folder. Start with the dated snapshot below to distinguish script behavior, current menu registration, and unfinished acceptance work. Older runtime evidence is preserved afterwards; it does not prove the current Explorer layout or launcher behavior.
 
+## Retired — 2026-11-12 (John)
+
+Removed, kept only in git history. The rows below this section that describe them are
+historical.
+
+| Retired | Covered now by |
+| --- | --- |
+| `sample-twin\` (menu entry `Sample Twin`) | Smart Cut Cases (Save sample, `import-synthetic`); its library path was missing on this PC |
+| `Repair-Mp4DisguisedTs.ps1` | Avidemux verified `Remux to MP4` (TS named `.mp4`) |
+| `Verify-VideoIntegrity.ps1` | Smart Cut Cases `--deep` / `--timing full` |
+| `Detect-BadCuts.ps1` | Avidemux Check Smart Cut; Smart Cut Cases `--deep` |
+
+Their tests went with them. `tests\Test-MediaTimeline.ps1` keeps the timeline-gap
+checks that lived in the Verify suite.
+
 ## MediaInfo update — 2026-11-12
 
 `inspector\inspect.ps1` was rewritten as MediaInfo 3 on the pinned ClaudeTui template:
@@ -13,8 +28,8 @@ Smart Cut Cases and Avidemux's own checks answer those questions. The old librar
 (including the empty scaffolding listed further down) are gone; the data layer is
 `inspector\lib\MediaInfo.ps1`. The menu entry is unchanged. Evidence:
 `tests\Test-MediaInspector.ps1` 56 assertions (virtual frames and keys), and a real
-terminal-panel run of a folder (async reading, Ctrl+C restore). Windows Terminal
-visual check from the Explorer entry: pending (John).
+terminal-panel run of a folder (async reading, Ctrl+C restore). Explorer entry in
+Windows Terminal: confirmed working by John (2026-11-12).
 
 ## Repair workflow update — 2026-09-05
 

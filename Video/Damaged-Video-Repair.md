@@ -125,7 +125,7 @@ stream θα άλλαζε το sync. Remux ή CFR conversion δεν ανακατ�
 ενδιάμεσες εικόνες που δεν υπάρχουν στο αρχείο. Δεν έγινε νέο retiming ή
 αφαίρεση περιεχομένου σε αυτό το follow-up.
 
-Τα `Verify-VideoIntegrity.ps1` και `Repair-DamagedVideo.ps1` χρησιμοποιούν
+Τα `Repair-Video.ps1` και `Repair-DamagedVideo.ps1` (παλιότερα και το αποσυρμένο `Verify-VideoIntegrity.ps1`) χρησιμοποιούν
 το shared `lib\MediaTimeline.ps1`: PTS σε presentation order, DTS σε packet
 order, median θετικών PTS deltas αντί για inflated packet durations.
 Gap warning όταν η διαφορά ξεπερνά `max(0.20 s, 4 × median cadence)`.

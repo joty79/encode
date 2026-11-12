@@ -110,14 +110,10 @@ pwsh -File '.\Video\Repair-TsTimestampRemux.ps1' `
   -SkipInputAnalysis
 ```
 
-Repair an `.mp4` filename that is actually an MPEG-TS container:
-
-```powershell
-pwsh -File '.\Video\Repair-Mp4DisguisedTs.ps1' `
-  -Path 'D:\Users\joty79\Desktop\1.mp4'
-```
-
-This helper first checks the real container. If the file is a normal MP4/MOV-style container, it stops without writing output. If the real container is MPEG-TS, it runs no-reencode `TS -> MKV -> MP4` repair and keeps the source file. It skips the `setts` timestamp rewrite by default because `D:\Users\joty79\Desktop\1.mp4` proved that `setts` can stretch the video duration when an MP4-named MPEG-TS file carries a mismatched cadence.
+An `.mp4` filename that is actually an MPEG-TS container is now handled by
+**Media Tools → Video → Remux to MP4** (Avidemux's verified remux). The helper
+`Repair-Mp4DisguisedTs.ps1` was retired on 2026-11-12; its lesson still applies.
+That helper first checked the real container. If the file is a normal MP4/MOV-style container, it stops without writing output. If the real container is MPEG-TS, it runs no-reencode `TS -> MKV -> MP4` repair and keeps the source file. It skips the `setts` timestamp rewrite by default because `D:\Users\joty79\Desktop\1.mp4` proved that `setts` can stretch the video duration when an MP4-named MPEG-TS file carries a mismatched cadence.
 
 Folder batch repair for all top-level `.ts` files:
 

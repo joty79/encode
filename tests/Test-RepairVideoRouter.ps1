@@ -104,10 +104,6 @@ try {
     $headerPlan = Invoke-RouterTest $header $headerOutput @('-AnalyzeOnly')
     Assert-That ($headerPlan.ExitCode -eq 2 -and $headerPlan.Report.Route -eq 'RebuildAacHeader') "Header diagnosis: $($headerPlan.Text)"
     Assert-That (-not (Test-Path -LiteralPath $headerOutput)) 'AnalyzeOnly must not render header repair.'
-    $integrityScript = Join-Path $repo 'Video\Verify-VideoIntegrity.ps1'
-    $integrity = & $shellExe -NoProfile -ExecutionPolicy Bypass -File $integrityScript -Path $header 2>&1 | Out-String
-    $integrityCode = $LASTEXITCODE
-    Assert-That ($integrityCode -eq 2 -and $integrity -match 'overread') 'Fast integrity must detect the malformed stsd warning even when FFmpeg exits zero.'
     $headerRepair = Invoke-RouterTest $header $headerOutput @('-Repair')
     Assert-That ($headerRepair.ExitCode -eq 0 -and $headerRepair.Report.Status -eq 'VerifiedRepair') "Header repair: $($headerRepair.Text)"
     Assert-That ($headerRepair.Report.SourceUnchanged -and (Get-FileHash -LiteralPath $header).Hash -eq $headerHash) 'Header repair must preserve source.'
