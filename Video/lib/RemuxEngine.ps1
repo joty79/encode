@@ -115,6 +115,14 @@ function Initialize-RemuxRuntime {
             ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding utf8
         $result.Created = $true
     }
+    # Copies made for earlier builds, or left half-made by an interrupted copy, are never used again (about 700 MB
+    # each): remove them. Only our own folders are touched (16 hex characters, with our manifest or an avidemux.exe),
+    # and the caller holds the runtime lock, so no other remux is using one.
+    foreach ($old in @(Get-ChildItem -LiteralPath $RuntimeRoot -Directory -ErrorAction SilentlyContinue)) {
+        if ($old.FullName -ieq $dir -or $old.Name -notmatch '^[0-9a-f]{16}$') { continue }
+        if (-not (Test-Path -LiteralPath (Join-Path $old.FullName 'runtime-manifest.json')) -and -not (Test-Path -LiteralPath (Join-Path $old.FullName 'avidemux.exe'))) { continue }
+        try { Remove-Item -LiteralPath $old.FullName -Recurse -Force } catch { }
+    }
     # Fresh portable settings for every run: nothing of an earlier run (prefs, recent files, projects) carries over.
     $settings = Join-Path $dir 'settings'
     if (Test-Path -LiteralPath $settings) { Remove-Item -LiteralPath $settings -Recurse -Force }
@@ -123,9 +131,11 @@ function Initialize-RemuxRuntime {
     return $result
 }
 
-# One engine request. Returns @{ ExitCode; Report; Problem; Leftovers }. $OnProgress gets (phase, percent);
-# $ShouldCancel is polled and, once true, the engine is asked to stop (it reports "cancelled").
-function Invoke-RemuxEngine {
+# One engine request, in three steps so an interactive caller stays responsive:
+#   Start-RemuxEngine -> job; Update-RemuxEngine $job (poll: returns $true while running, sets Phase/Percent);
+#   Request-RemuxEngineCancel $job; Complete-RemuxEngine $job -> @{ ExitCode; Report; Problem; Leftovers; WorkDir }.
+# Invoke-RemuxEngine runs the three in a loop (callbacks: $OnProgress (phase, percent); $ShouldCancel polled).
+function Start-RemuxEngine {
     param(
         [Parameter(Mandatory)][hashtable]$Runtime,
         [Parameter(Mandatory)][ValidateSet('plan', 'run')][string]$Mode,
@@ -133,8 +143,6 @@ function Invoke-RemuxEngine {
         [Parameter(Mandatory)][string]$WorkDir,
         $Expect,
         [string]$RecordStore,
-        [scriptblock]$OnProgress,
-        [scriptblock]$ShouldCancel,
         [int]$StartTimeoutSeconds = 120
     )
     $id = [guid]::NewGuid().ToString()
@@ -154,24 +162,34 @@ function Invoke-RemuxEngine {
     $psi.Environment['ADM_REMUX_CLI'] = $reqPath
     $started = Get-Date
     $p = [System.Diagnostics.Process]::Start($psi)
-    $null = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
-    $last = ''; $cancelSent = $false; $problem = $null
-    while (-not $p.HasExited) {
-        Start-Sleep -Milliseconds 100
-        $line = $null
-        try { $line = [IO.File]::ReadAllText($req.progress).Trim() } catch {}
-        if ($line -and $line -ne $last) {
-            $last = $line
-            $parts = $line -split ' '
-            if ($OnProgress) { & $OnProgress $parts[0] ([int]($parts[1] ?? 0)) }
-        }
-        if (-not $cancelSent -and $ShouldCancel -and (& $ShouldCancel)) { New-Item -ItemType File -Path $req.cancel -Force | Out-Null; $cancelSent = $true }
-        if (-not $last -and ((Get-Date) - $started).TotalSeconds -gt $StartTimeoutSeconds) {
-            $problem = 'Avidemux did not start the remux (no answer). It was stopped.'
-            try { $p.Kill($true) } catch {}
-            break
-        }
+    $null = $p.StandardOutput.ReadToEndAsync()
+    @{ Id = $id; Dir = $dir; Request = $req; File = $File; Process = $p; ErrTask = $p.StandardError.ReadToEndAsync(); Started = $started
+        StartTimeoutSeconds = $StartTimeoutSeconds; Last = ''; Phase = ''; Percent = 0; CancelSent = $false; Problem = $null }
+}
+
+function Update-RemuxEngine([hashtable]$Job) {
+    if ($Job.Process.HasExited) { return $false }
+    $line = $null
+    try { $line = [IO.File]::ReadAllText($Job.Request.progress).Trim() } catch {}
+    if ($line -and $line -ne $Job.Last) {
+        $Job.Last = $line
+        $parts = $line -split ' '
+        $Job.Phase = $parts[0]; $Job.Percent = [int]($parts[1] ?? 0)
     }
+    if (-not $Job.Last -and ((Get-Date) - $Job.Started).TotalSeconds -gt $Job.StartTimeoutSeconds) {
+        $Job.Problem = 'Avidemux did not start the remux (no answer). It was stopped.'
+        try { $Job.Process.Kill($true) } catch {}
+        return $false
+    }
+    $true
+}
+
+function Request-RemuxEngineCancel([hashtable]$Job) {
+    if (-not $Job.CancelSent) { New-Item -ItemType File -Path $Job.Request.cancel -Force | Out-Null; $Job.CancelSent = $true }
+}
+
+function Complete-RemuxEngine([hashtable]$Job) {
+    $p = $Job.Process; $req = $Job.Request; $id = $Job.Id; $problem = $Job.Problem
     $p.WaitForExit()
     $report = $null
     if (Test-Path -LiteralPath $req.out) {
@@ -185,15 +203,37 @@ function Invoke-RemuxEngine {
         }
     }
     if (-not $report -and -not $problem) {
-        $why = ($errTask.Result -split "`n" | Where-Object { $_ -match 'remuxCli' } | Select-Object -First 1)
+        $why = ($Job.ErrTask.Result -split "`n" | Where-Object { $_ -match 'remuxCli' } | Select-Object -First 1)
         $problem = "Avidemux ended without a report (exit code $($p.ExitCode))." + $(if ($why) { " $($why.Trim())" } else { '' })
     }
     # Without a report nothing says what was left: temporary files of this source made since the start.
     $leftovers = @()
     if (-not $report) {
-        $src = Get-Item -LiteralPath $File
+        $src = Get-Item -LiteralPath $Job.File
         $leftovers = @(Get-ChildItem -LiteralPath $src.DirectoryName -Filter "$($src.Name).smartcut-tmp-*" -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.CreationTime -ge $started.AddSeconds(-2) } | ForEach-Object FullName)
+            Where-Object { $_.CreationTime -ge $Job.Started.AddSeconds(-2) } | ForEach-Object FullName)
     }
-    return @{ ExitCode = $p.ExitCode; Report = $report; Problem = $problem; Leftovers = $leftovers; WorkDir = $dir }
+    return @{ ExitCode = $p.ExitCode; Report = $report; Problem = $problem; Leftovers = $leftovers; WorkDir = $Job.Dir }
+}
+
+function Invoke-RemuxEngine {
+    param(
+        [Parameter(Mandatory)][hashtable]$Runtime,
+        [Parameter(Mandatory)][ValidateSet('plan', 'run')][string]$Mode,
+        [Parameter(Mandatory)][string]$File,
+        [Parameter(Mandatory)][string]$WorkDir,
+        $Expect,
+        [string]$RecordStore,
+        [scriptblock]$OnProgress,
+        [scriptblock]$ShouldCancel,
+        [int]$StartTimeoutSeconds = 120
+    )
+    $job = Start-RemuxEngine -Runtime $Runtime -Mode $Mode -File $File -WorkDir $WorkDir -Expect $Expect -RecordStore $RecordStore -StartTimeoutSeconds $StartTimeoutSeconds
+    $shown = ''
+    while (Update-RemuxEngine $job) {
+        Start-Sleep -Milliseconds 100
+        if ($OnProgress -and $job.Last -and $job.Last -ne $shown) { $shown = $job.Last; & $OnProgress $job.Phase $job.Percent }
+        if ($ShouldCancel -and (& $ShouldCancel)) { Request-RemuxEngineCancel $job }
+    }
+    return Complete-RemuxEngine $job
 }

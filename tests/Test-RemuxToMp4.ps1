@@ -1,0 +1,104 @@
+#Requires -Version 7.2
+# Remux to MP4 (Video\Remux-ToMp4.ps1): the playback remux (FFmpeg) on real fixtures, consent in plain mode, rendered
+# frames of every screen at several sizes, and, when the published Avidemux build is installed, the verified engine
+# (plan for H.264 TS, refusal for MKV) through the async API. Virtual evidence for the UI; not Windows Terminal proof.
+[CmdletBinding()]
+param([string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('encode-remux-tests-' + [guid]::NewGuid().ToString('N'))))
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$script = Join-Path $root 'Video\Remux-ToMp4.ps1'
+. (Join-Path $root 'Video\lib\RemuxPlayback.ps1')
+. (Join-Path $root 'Video\lib\RemuxEngine.ps1')
+Import-Module (Join-Path $root 'Video\lib\ClaudeTui.psm1') -Force
+$script:Passed = 0
+function Assert-That($Condition, [string]$Message) { if (-not $Condition) { throw "ASSERT: $Message" }; $script:Passed++; Write-Host "PASS: $Message" }
+function Invoke-Fixture([string[]]$Arguments) { & ffmpeg -hide_banner -loglevel error -nostdin -n @Arguments; if ($LASTEXITCODE -ne 0) { throw "Fixture FFmpeg exit $LASTEXITCODE" } }
+function Invoke-Remux([string[]]$Arguments) { $o = & pwsh -NoProfile -File $script @Arguments 2>&1; @{ Code = $LASTEXITCODE; Text = ($o | Out-String) } }
+function Get-Plain([string]$Line) { $Line -replace "`e\[[0-9;?]*[A-Za-z]", '' -replace "`e\][^\a]*\a", '' }
+$ff = (Get-Command ffmpeg).Source; $fp = (Get-Command ffprobe).Source
+
+New-Item -ItemType Directory -Path $OutputDirectory | Out-Null
+Write-Host "Artifacts: $OutputDirectory"
+$srt = Join-Path $OutputDirectory 'c.srt'; "1`n00:00:00,000 --> 00:00:01,000`nHi" | Set-Content $srt
+$mkv = Join-Path $OutputDirectory 'multi track [1] & ''x''.mkv'
+Invoke-Fixture @('-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=3', '-f', 'lavfi', '-i', 'sine=f=440:duration=3', '-i', $srt,
+    '-map', '0:v', '-map', '1:a', '-map', '1:a', '-map', '2:s', '-c:v', 'libx264', '-bf', '2', '-c:a:0', 'aac', '-c:a:1', 'pcm_s16le', '-c:s', 'ass',
+    '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=ell', $mkv)
+$ts = Join-Path $OutputDirectory 'plain.ts'
+Invoke-Fixture @('-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=3', '-f', 'lavfi', '-i', 'sine=f=440:duration=3', '-c:v', 'libx264', '-bf', '2', '-c:a', 'aac', '-f', 'mpegts', $ts)
+$wmv = Join-Path $OutputDirectory 'old.wmv'
+Invoke-Fixture @('-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=2', '-c:v', 'wmv2', $wmv)
+
+# ---- playback plan -------------------------------------------------------------------------------------------
+$plan = Get-PlaybackPlan $fp $mkv
+$by = @{}; foreach ($st in $plan.Streams) { $by[$st.Index] = $st }
+Assert-That ($plan.Ok -and $by[0].Action -eq 'copy' -and $by[1].Action -eq 'copy') 'H.264 picture and AAC sound are copied'
+Assert-That ($by[2].Action -eq 'aac' -and $plan.ConvertCount -eq 1) 'PCM sound is planned as AAC conversion'
+Assert-That ($by[3].Action -eq 'text' -and $by[3].Why -match 'styling') 'ASS subtitles become MP4 text, with the styling note'
+Assert-That ($plan.Target -like '*multi track `[1`] & ''x''.remux.mp4') 'Target is <name>.remux.mp4 beside the source'
+$wplan = Get-PlaybackPlan $fp $wmv
+Assert-That (-not $wplan.Ok -and $wplan.Why -match 'Encode Video') 'A picture codec MP4 cannot carry is refused with the way out'
+
+# ---- playback runs (plain mode) ---------------------------------------------------------------------------------
+$hash = (Get-FileHash -LiteralPath $mkv).Hash
+$r = Invoke-Remux @('-InputFile', $mkv, '-Playback')
+Assert-That ($r.Code -eq 0 -and $r.Text -match 'Plan only' -and -not (Test-Path -LiteralPath $plan.Target)) 'Without -Yes the playback plan writes nothing'
+$r = Invoke-Remux @('-InputFile', $mkv, '-Playback', '-Yes')
+Assert-That ($r.Code -eq 0 -and (Test-Path -LiteralPath $plan.Target)) 'Playback remux writes the MP4'
+$streams = (& $fp -v error -show_entries stream=codec_name -of csv=p=0 $plan.Target) -join ','
+Assert-That ($streams -eq 'h264,aac,aac,mov_text') "Output tracks: picture, both sounds (one converted), MP4 text ($streams)"
+Assert-That ((Get-FileHash -LiteralPath $mkv).Hash -eq $hash) 'Source unchanged'
+$r = Invoke-Remux @('-InputFile', $mkv, '-Playback', '-Yes', '-DropAudio')
+$second = Join-Path $OutputDirectory 'multi track [1] & ''x''.remux-2.mp4'
+$streams = (& $fp -v error -show_entries stream=codec_name -of csv=p=0 -- $second) -join ','
+Assert-That ($r.Code -eq 0 -and $streams -eq 'h264,aac,mov_text') "Existing output kept; -DropAudio drops the PCM track ($streams)"
+Assert-That (-not @(Get-ChildItem -LiteralPath $OutputDirectory -Filter '*remux-tmp*').Count) 'No temporary file left'
+$r = Invoke-Remux @('-InputFile', $wmv, '-Playback', '-Yes')
+Assert-That ($r.Code -eq 1 -and $r.Text -match 'Not remuxed') 'Refused playback remux exits 1 and writes nothing'
+
+# Cancel: the job stops and its temporary file goes.
+$big = Join-Path $OutputDirectory 'long.mkv'
+Invoke-Fixture @('-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=25:duration=120', '-c:v', 'libx264', '-preset', 'ultrafast', $big)
+$job = Start-PlaybackRemux (Get-PlaybackPlan $fp $big) $true $ff $fp
+Start-Sleep -Milliseconds 300; Stop-PlaybackRemux $job
+Assert-That ($job.Cancelled -and -not (Test-Path -LiteralPath $job.Temp)) 'Cancel stops FFmpeg and removes the partial file'
+
+# ---- frames --------------------------------------------------------------------------------------------------------
+function Get-Frame([string[]]$Arguments) { @(& pwsh -NoProfile -File $script @Arguments) }
+foreach ($glyphs in 'Nerd', 'Ascii') {
+    foreach ($size in @(@(120, 34), @(100, 30), @(80, 30), @(60, 20))) {
+        foreach ($case in @(@('plan', 'checking'), @('plan', 'ok'), @('plan', 'refused'), @('plan', 'unavailable'), @('run', 'ok'), @('result', 'ok'))) {
+            $frame = Get-Frame @('-InputFile', $mkv, '-PreviewScreen', $case[0], '-PreviewEngine', $case[1], '-Glyphs', $glyphs, '-PreviewWidth', $size[0], '-PreviewHeight', $size[1])
+            Initialize-TuiGlyphs -Mode $glyphs
+            $wrong = @($frame | Where-Object { (TuiWidth $_) -ne $size[0] })
+            Assert-That ($frame.Count -eq $size[1] -and -not $wrong.Count) "$($case -join '/') frame is exactly $($size[0])×$($size[1]) ($glyphs)"
+        }
+    }
+}
+$text = (Get-Frame @('-InputFile', $mkv, '-PreviewScreen', 'plan', '-PreviewEngine', 'refused', '-Glyphs', 'Unicode') | ForEach-Object { Get-Plain $_ }) -join "`n"
+Assert-That ($text -match 'AVIDEMUX CANNOT VERIFY' -and $text -match 'Not supported yet') 'Refusal banner and Avidemux''s reason are shown'
+Assert-That ($text -match 'Tracks · 4' -and $text -match 'ell' -and $text -match 'AAC' -and $text -match 'MP4 text') 'Every track is listed with its playback action'
+Assert-That ($text -match '\[A\] Drop unsupported audio') 'Audio choice offered when a track needs converting'
+$text = (Get-Frame @('-InputFile', $mkv, '-PreviewScreen', 'plan', '-PreviewEngine', 'checking', '-Glyphs', 'Unicode') | ForEach-Object { Get-Plain $_ }) -join "`n"
+Assert-That ($text -match 'CHECKING' -and $text -match '\[P\] Playback remux') 'While Avidemux is checking, the plan and the playback choice are already there'
+
+# ---- verified engine (only with the installed, published build) ------------------------------------------------------
+$installed = 'C:\Program Files\avidemux_64'
+$builds = 'Z:\ChatGPT\Avidemux\versions\builds.json'
+if ((Test-Path "$installed\avidemux.exe") -and (Test-Path $builds)) {
+    $lock = Enter-RemuxRuntimeLock 60000
+    try {
+        $rt = Initialize-RemuxRuntime -InstalledDir $installed -RuntimeRoot (Join-Path $env:LOCALAPPDATA 'MediaTools\RemuxRuntime') -BuildsJson $builds
+        Assert-That (-not $rt.Problem) "Engine runtime ready ($($rt.Build))"
+        $work = Join-Path $OutputDirectory 'engine'; New-Item -ItemType Directory $work | Out-Null
+        $p = Invoke-RemuxEngine -Runtime $rt -Mode plan -File $ts -WorkDir $work
+        Assert-That ($p.Report.outcome -eq 'plan') 'Verified plan for an H.264 TS'
+        $p = Invoke-RemuxEngine -Runtime $rt -Mode plan -File $mkv -WorkDir $work
+        Assert-That ($p.Report.outcome -eq 'refused' -and $p.Report.why -match 'Not supported') 'Verified remux refuses MKV with a reason'
+        $old = @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'MediaTools\RemuxRuntime') -Directory)
+        Assert-That ($old.Count -eq 1) 'Only the current build''s runtime copy is kept'
+    } finally { Exit-RemuxRuntimeLock $lock }
+} else { Write-Host 'SKIP: verified engine (installed build or builds.json not reachable)' }
+
+Write-Host "PASS: Remux to MP4 suite complete ($script:Passed assertions). Artifacts: $OutputDirectory"

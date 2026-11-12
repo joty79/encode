@@ -133,6 +133,16 @@ and `Fix TS -> MP4` stays on `.ts` for streams the verified remux refuses (for e
 MPEG-2 TS, which phase 1 does not cover). This reopens the case for phase 2 on a later
 decision; nothing is scheduled.
 
+Done the same day: one `Remux to MP4` entry with two ways in one ClaudeTui screen. The verified remux (this
+plan's engine) where Avidemux accepts the file; otherwise, or by choice, a **playback remux** with FFmpeg
+(`Video\lib\RemuxPlayback.ps1`): all tracks MP4 can carry, text subtitles as MP4 text, unsupported sound to AAC on
+request, checked by tracks, duration and a full read, not packet by packet. It replaced `Remux to MP4 (Safe Mode)` on
+`.mkv` and was added to `.flv .mpeg .mpg .vob .webm`. Phase 2 (a verified MKV remux in Avidemux) stays on hold: the
+playback remux covers watching, and Smart Cut reads MKV directly.
+
+Open for the Avidemux owner: the engine's `plan` phase sometimes takes about 21 s (six times on a 66 MB H.264 TS,
+then 0.3 s on repeats, with Avidemux's own phase timings in the report); not found in the dispatcher.
+
 ### Phase 1 result (2026-11-05): built, reviewed, published, not installed
 
 Avidemux build `hybrid83-ff902-remux-cli` (`claude/remux-cli-p1` `6cb1f5d03`, on the installed avi-output-v3) is
