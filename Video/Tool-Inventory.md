@@ -4,6 +4,18 @@
 
 This is the operational map for the `Video` folder. Start with the dated snapshot below to distinguish script behavior, current menu registration, and unfinished acceptance work. Older runtime evidence is preserved afterwards; it does not prove the current Explorer layout or launcher behavior.
 
+## MediaInfo update — 2026-11-12
+
+`inspector\inspect.ps1` was rewritten as MediaInfo 3 on the pinned ClaudeTui template:
+minimal file information only (container, duration, size, video, audio, subtitles).
+The Smart Cut verdict, packet timing samples and personal bitrate tiers were removed;
+Smart Cut Cases and Avidemux's own checks answer those questions. The old libraries
+(including the empty scaffolding listed further down) are gone; the data layer is
+`inspector\lib\MediaInfo.ps1`. The menu entry is unchanged. Evidence:
+`tests\Test-MediaInspector.ps1` 56 assertions (virtual frames and keys), and a real
+terminal-panel run of a folder (async reading, Ctrl+C restore). Windows Terminal
+visual check from the Explorer entry: pending (John).
+
 ## Repair workflow update — 2026-09-05
 
 Start with [Repair-Video.md](Repair-Video.md) for a symptom-to-script guide,
@@ -153,16 +165,9 @@ The following legacy Registry groups were manually imported and runtime-verified
 
 ## Inert Inspector Scaffolding
 
-These tracked files are currently zero bytes and are not loaded by `inspect.ps1`:
-
-- `inspector\config\policy.psd1`
-- `inspector\lib\Flags.ps1`
-- `inspector\lib\Probe.ps1`
-- `inspector\Readme.md`
-
-They have been empty since the repository's initial commit, have no references, and
-perform no runtime role. Preserve them as inert historical scaffolding for now;
-populate or remove them only during the Inspector/context-menu redesign.
+Removed on 2026-11-12 with the MediaInfo 3 rewrite (`inspector\config\policy.psd1`,
+`inspector\lib\Flags.ps1`, `inspector\Readme.md`; `Probe.ps1` had meanwhile been
+filled and was replaced by `lib\MediaInfo.ps1`).
 
 ## Dependency Snapshot — 2026-08-25
 
