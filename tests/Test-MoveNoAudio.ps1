@@ -132,6 +132,9 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
     Check ((Plain (Preview 'q')) -match 'QUIT after q') 'Q quits'
     $f = Preview 'D3' 70 20
     Check ($f.Count -eq 20 -and @((Plain $f) -split "`n" | Where-Object { $_.Length -gt 70 }).Count -eq 0) 'narrow window fits'
+    $o = @(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory $dir -PreviewScreen scan -Glyphs Unicode -Jobs 2)
+    $t = Plain $o
+    Check ($o[0] -match '^SCAN 1 files, 2 at a time' -and $t -match '3 No audio 1' -and $t -match 'all checked') 'background scanner reads every file (worker threads)'
     $t = Plain (Preview 'D3,m,Enter')
     Check ($t -match 'Moved 1 file' -and -not (Test-Path -LiteralPath (Join-Path $dir 'again.mp4')) -and (Test-Path -LiteralPath (Join-Path $dir 'no_audio\again.mp4'))) 'Enter moves after the confirmation'
     $env:PATH = $originalPath
