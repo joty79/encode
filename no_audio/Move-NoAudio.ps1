@@ -326,8 +326,7 @@ function Get-ListBody([int]$Width, [int]$Height) {
     $reach = $layout.ListHeight
     $from = [Math]::Max(0, $S.Sel.Index - $reach); $to = [Math]::Min($visible.Count - 1, $S.Sel.Index + $reach)
     for ($i = $from; $i -le $to; $i++) { $it = $visible[$i]; if ($null -eq $it.Cells) { $it.Cells = Get-RowCells $it.Entry } }
-    # ClaudeTui 1.3.0 -Synced unrolls a 0/1-item list and throws (reported); TuiList syncs those itself.
-    $list = TuiList $ListColumns $visible $S.Sel ($layout.ListWidth - 4) -MaxRows ($layout.ListHeight - 2) -NoMarks -Empty $empty -Accent $tab.Accent -Synced:($visible.Count -ge 2)
+    $list = TuiList $ListColumns $visible $S.Sel ($layout.ListWidth - 4) -MaxRows ($layout.ListHeight - 2) -NoMarks -Empty $empty -Accent $tab.Accent -Synced
     $listCard = TuiCard $tab.Label $G.List $tab.Accent $list $layout.ListWidth -Footer (Get-TuiListStatus $S.Sel) -Height $layout.ListHeight
     $title = if ($current) { Safe $current.File.Name } else { 'Details' }
     $accent = if ($current -and $current.Result) { switch ($current.Result.Status) { 'Audio' { 'Green' } 'NoAudio' { 'Amber' } default { 'Red' } } } else { 'Violet' }
