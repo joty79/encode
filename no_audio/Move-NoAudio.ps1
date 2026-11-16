@@ -25,6 +25,10 @@
 .PARAMETER Move
     Non-interactive only: also move the "No audio" files into the no_audio subfolder.
 
+.PARAMETER Jobs
+    How many ffprobe run at once. Default: by the folder's drive, up to 12 on an SSD
+    (never more than the CPU threads), 3 on an HDD, 4 on a network or unknown drive.
+
 .PARAMETER Glyphs
     Nerd (Windows Terminal default), Unicode or Ascii.
 
@@ -36,6 +40,7 @@ param(
     [Parameter(Position = 0)][Alias('Path')][string]$TargetDirectory = $PWD,
     [switch]$NonInteractive,
     [switch]$Move,
+    [ValidateRange(0, 32)][int]$Jobs = 0,
     [ValidateSet('Auto', 'Nerd', 'Unicode', 'Ascii')][string]$Glyphs = 'Auto',
     [ValidateSet('list', 'loading', 'file')][string]$PreviewScreen,
     [int]$PreviewWidth = 120,
@@ -95,7 +100,9 @@ Import-Module (Join-Path $PSScriptRoot 'lib\ClaudeTui.psm1') -Force
 Initialize-TuiGlyphs -Mode $Glyphs
 $G = $TuiGlyph
 $Dash = if ((Get-TuiGlyphMode) -eq 'Ascii') { '-' } else { '—' }
-$MaxJobs = 3
+# ffprobe at once: by drive type (SSD up to 12, HDD 3), unless -Jobs says otherwise.
+$parallel = if ($Jobs -gt 0) { @{ Count = $Jobs; Drive = 'set by -Jobs' } } elseif ($Folder -and -not $folderError) { Get-AudioCheckParallelCount $Folder } else { @{ Count = 3; Drive = '' } }
+$MaxJobs = $parallel.Count
 $ProbeTimeoutSeconds = 60
 
 # Group is kept with the result and Item caches the list row, so a frame never re-derives them.
@@ -379,7 +386,7 @@ function Get-Screen([int]$Width, [int]$Height) {
     $identity = "$(TuiBold Text $name)$(TuiPaint Dim "  $($G.Sep)  $($entries.Count) video file$(if ($entries.Count -ne 1) { 's' })")"
     $stats = Get-Stats
     $pending = $stats.Pending
-    if ($pending) { $identity += TuiPaint Violet "  $($G.Sep)  $(TuiSpinner) checked $($entries.Count - $pending) of $($entries.Count)" }
+    if ($pending) { $identity += TuiPaint Violet "  $($G.Sep)  $(TuiSpinner) checked $($entries.Count - $pending) of $($entries.Count)$(TuiPaint Dim "  $($G.Sep)  $MaxJobs at a time ($($parallel.Drive))")" }
     elseif ($entries.Count) { $identity += TuiPaint Green "  $($G.Sep)  $($G.Ok) all checked" }
     $header = [Collections.Generic.List[string]]::new()
     $header.Add((TuiGradient "  $($G.Audio)  CHECK AUDIO" $Width)); $header.Add((TuiFit " $identity" $Width))
