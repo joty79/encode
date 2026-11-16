@@ -98,7 +98,8 @@ $Dash = if ((Get-TuiGlyphMode) -eq 'Ascii') { '-' } else { '—' }
 $MaxJobs = 3
 $ProbeTimeoutSeconds = 60
 
-$entries = @(foreach ($file in $files) { @{ Key = $file.FullName; File = $file; Result = $null; Job = $null; Lines = $null; Started = $null; Moved = $null; MoveError = $null } })
+# Group is kept with the result and Item caches the list row, so a frame never re-derives them.
+$entries = @(foreach ($file in $files) { @{ Key = $file.FullName; File = $file; Result = $null; Group = 'Pending'; Item = $null; Job = $null; Lines = $null; Started = $null; Moved = $null; MoveError = $null } })
 $byKey = @{}
 foreach ($e in $entries) { $byKey[$e.Key] = $e }
 
@@ -112,23 +113,57 @@ $S = @{
     Screen = 'list'; Tab = 'All'; Current = $null; Confirm = $false
     Sel = (New-TuiSelection); ListScroll = (New-TuiScroll); FileScroll = (New-TuiScroll)
     Toast = $null; ToastUntil = [datetime]::MinValue
+    ProbeDirty = $false; ProbeFrameAt = [datetime]::MinValue
 }
+$Running = [Collections.Generic.List[object]]::new()
+# While files are being read, results reach the screen at most this often. A frame for every
+# finished ffprobe kept the loop drawing, and keys waited behind the frames (John: input lag).
+$ProbeFrameMilliseconds = 300
 
 function Show-Toast([string]$Text) { $S.Toast = $Text; $S.ToastUntil = [datetime]::Now.AddSeconds(4) }
 function Get-Entry([string]$Key) { if ($Key -and $byKey.ContainsKey($Key)) { $byKey[$Key] } else { $null } }
-function Get-Running { , @($entries | Where-Object { $null -ne $_.Job }) }
-function Get-Group($Entry) { if ($null -eq $Entry.Result) { 'Pending' } else { $Entry.Result.Status } }
-function Get-InTab([string]$Tab) { , @($entries | Where-Object { $Tab -eq 'All' -or (Get-Group $_) -eq $Tab }) }
-function Get-Pending { @($entries | Where-Object { $null -eq $_.Result }).Count }
-function Get-ToMove { , @($entries | Where-Object { (Get-Group $_) -eq 'NoAudio' -and -not $_.Moved }) }
+function Get-Running { , $Running.ToArray() }
+function Set-EntryResult($Entry, $Result) {
+    $Entry.Result = $Result
+    $Entry.Group = if ($null -eq $Result) { 'Pending' } else { $Result.Status }
+    $Entry.Item = $null
+}
+function Get-InTab([string]$Tab) {
+    $list = [Collections.Generic.List[object]]::new()
+    foreach ($e in $entries) { if ($Tab -eq 'All' -or $e.Group -eq $Tab) { $list.Add($e) } }
+    , $list.ToArray()
+}
+function Get-Stats {
+    $s = @{ All = $entries.Count; Audio = 0; NoAudio = 0; Error = 0; Pending = 0; ToMove = 0 }
+    foreach ($e in $entries) { $s[$e.Group]++; if ($e.Group -eq 'NoAudio' -and -not $e.Moved) { $s.ToMove++ } }
+    $s
+}
+function Get-Pending { (Get-Stats).Pending }
+function Get-ToMove {
+    $list = [Collections.Generic.List[object]]::new()
+    foreach ($e in $entries) { if ($e.Group -eq 'NoAudio' -and -not $e.Moved) { $list.Add($e) } }
+    , $list.ToArray()
+}
 
 # ---- background reading: a few ffprobe processes, the file in view first ---------------------
 function Complete-Entry($Entry, [int]$ExitCode, [string]$Stdout, [string]$Stderr) {
-    $Entry.Result = ConvertTo-AudioCheckResult $ExitCode $Stdout $Stderr $Entry.Key
+    Set-EntryResult $Entry (ConvertTo-AudioCheckResult $ExitCode $Stdout $Stderr $Entry.Key)
     $Entry.Job = $null; $Entry.Lines = $null
+    [void]$Running.Remove($Entry)
 }
 
+# Returns $true when the screen should be redrawn (throttled while reading).
 function Update-Probes {
+    $changed = Step-Probes
+    if ($changed) { $S.ProbeDirty = $true }
+    if (-not $S.ProbeDirty) { return $false }
+    $now = [datetime]::Now
+    if ($Running.Count -and ($now - $S.ProbeFrameAt).TotalMilliseconds -lt $ProbeFrameMilliseconds) { return $false }
+    $S.ProbeDirty = $false; $S.ProbeFrameAt = $now
+    $true
+}
+
+function Step-Probes {
     $changed = $false
     foreach ($e in (Get-Running)) {
         foreach ($l in (Receive-TuiProcessLines $e.Job)) { $e.Lines.Add($l) }
@@ -139,7 +174,7 @@ function Update-Probes {
             $changed = $true
         }
     }
-    $free = $MaxJobs - (Get-Running).Count
+    $free = $MaxJobs - $Running.Count
     if ($free -le 0) { return $changed }
     $queue = [Collections.Generic.List[object]]::new()
     $first = Get-Entry $(if ($S.Screen -eq 'file') { $S.Current } else { $S.Sel.Current })
@@ -151,6 +186,7 @@ function Update-Probes {
             $e.Lines = [Collections.Generic.List[string]]::new()
             $e.Started = [datetime]::Now
             $e.Job = Start-TuiProcess $Ffprobe (Get-AudioCheckProbeArguments $e.File.FullName)
+            $Running.Add($e)
         } catch { Complete-Entry $e -1 '' "ffprobe could not start: $($_.Exception.Message)"; $changed = $true }
     }
     $changed
@@ -162,7 +198,7 @@ function Stop-Probes { foreach ($e in (Get-Running)) { Stop-TuiProcess $e.Job -G
 function Safe([string]$Text) { ConvertTo-TuiSafeText $Text -SingleLine }
 
 function Get-ResultCell($Entry) {
-    if ($null -eq $Entry.Result) { return TuiPaint Violet "$(TuiSpinner) checking" }
+    if ($null -eq $Entry.Result) { return TuiPaint Violet "$($G.Pending) checking" }  # no spinner: rows are cached
     if ($Entry.MoveError) { return TuiPaint Red "$($G.Bad) not moved" }
     if ($Entry.Moved) { return TuiPaint Teal "$($G.Ok) moved" }
     switch ($Entry.Result.Status) {
@@ -182,10 +218,10 @@ function Get-AudioCell($Entry) {
 }
 
 # ---- tabs ---------------------------------------------------------------------------------------
-function Get-TabLine([int]$Width) {
+function Get-TabLine([int]$Width, $Stats) {
     $parts = for ($i = 0; $i -lt $Tabs.Count; $i++) {
         $t = $Tabs[$i]
-        $count = (Get-InTab $t.Id).Count
+        $count = $Stats[$t.Id]
         $text = " $($i + 1) $($t.Label) $count "
         if ($t.Id -eq $S.Tab) { TuiBanner $t.Accent $text (TuiWidth $text) }
         elseif ($count -eq 0 -and $t.Id -ne 'All') { TuiPaint Dim $text }
@@ -212,18 +248,25 @@ $ListColumns = @(
     @{ Title = 'Size'; Width = 9; Align = 'Right'; HideBelow = 72 }
 )
 
-function Get-ListItems {
-    $items = foreach ($e in (Get-InTab $S.Tab)) {
-        $r = $e.Result
-        $tone = if ($r -and $r.Status -eq 'Error') { 'Red' } else { 'Text' }
-        $dur = if ($r) { Format-AudioCheckDuration $r.Duration } else { '' }
-        @{
-            Key = $e.Key; Search = $e.File.Name
-            Cells = @((Get-ResultCell $e), (TuiPaint $tone (Safe $e.File.Name)), (Get-AudioCell $e),
-                (TuiPaint Muted $(if ($dur) { $dur } else { $Dash })), (TuiPaint Muted (Format-AudioCheckSize $e.File.Length)))
-        }
+function New-ListItem($Entry) {
+    $r = $Entry.Result
+    $tone = if ($r -and $r.Status -eq 'Error') { 'Red' } else { 'Text' }
+    $dur = if ($r) { Format-AudioCheckDuration $r.Duration } else { '' }
+    @{
+        Key = $Entry.Key; Search = $Entry.File.Name
+        Cells = @((Get-ResultCell $Entry), (TuiPaint $tone (Safe $Entry.File.Name)), (Get-AudioCell $Entry),
+            (TuiPaint Muted $(if ($dur) { $dur } else { $Dash })), (TuiPaint Muted (Format-AudioCheckSize $Entry.File.Length)))
     }
-    , @($items)
+}
+
+function Get-ListItems {
+    $list = [Collections.Generic.List[object]]::new()
+    foreach ($e in $entries) {
+        if ($S.Tab -ne 'All' -and $e.Group -ne $S.Tab) { continue }
+        if ($null -eq $e.Item) { $e.Item = New-ListItem $e }
+        $list.Add($e.Item)
+    }
+    , $list.ToArray()
 }
 
 function Add-Wrapped($Rows, [string]$Text, [string]$Tone, [int]$Inner, [string]$Indent = '') {
@@ -311,14 +354,14 @@ function Get-EmptyBody([int]$Width) {
 }
 
 # ---- frame --------------------------------------------------------------------------------------
-function Get-Chips {
+function Get-Chips($Stats) {
     if (-not $entries.Count) { return , @((TuiChip 'Q' 'Quit' 'Red')) }
     if ($S.Screen -eq 'file') { return , @((TuiChip 'Esc' 'Back' 'Violet'), (TuiChip 'Q' 'Quit' 'Red')) }
     if ($S.Confirm) { return , @((TuiChip 'Enter' 'Move' 'Amber'), (TuiChip 'Esc' 'Cancel' 'Violet')) }
     if ($S.Sel.Editing) { return , @((TuiChip "$($G.Up)$($G.Down)" 'Select' 'Violet'), (TuiChip 'Enter' 'Keep filter' 'Teal'), (TuiChip 'Esc' 'Clear filter' 'Red')) }
-    $toMove = (Get-ToMove).Count
-    $pending = Get-Pending
-    $errors = (Get-InTab 'Error').Count
+    $toMove = $Stats.ToMove
+    $pending = $Stats.Pending
+    $errors = $Stats.Error
     $chips = @(
         (TuiChip '1-4' 'Group' 'Violet'), (TuiChip 'Enter' 'Details' 'Green'),
         (TuiChip 'M' $(if ($toMove) { "Move $toMove to $($script:AudioCheckFolderName)" } else { 'Move' }) 'Amber' -Disabled:($toMove -eq 0 -or $pending -gt 0)),
@@ -334,14 +377,15 @@ function Get-Screen([int]$Width, [int]$Height) {
     $leaf = if ($Folder) { Split-Path $Folder -Leaf } else { '' }
     $name = Safe $(if ($leaf) { $leaf } elseif ($Folder) { $Folder } else { $TargetDirectory })
     $identity = "$(TuiBold Text $name)$(TuiPaint Dim "  $($G.Sep)  $($entries.Count) video file$(if ($entries.Count -ne 1) { 's' })")"
-    $pending = Get-Pending
+    $stats = Get-Stats
+    $pending = $stats.Pending
     if ($pending) { $identity += TuiPaint Violet "  $($G.Sep)  $(TuiSpinner) checked $($entries.Count - $pending) of $($entries.Count)" }
     elseif ($entries.Count) { $identity += TuiPaint Green "  $($G.Sep)  $($G.Ok) all checked" }
     $header = [Collections.Generic.List[string]]::new()
     $header.Add((TuiGradient "  $($G.Audio)  CHECK AUDIO" $Width)); $header.Add((TuiFit " $identity" $Width))
-    if ($entries.Count -and $S.Screen -eq 'list') { $header.Add((Get-TabLine $Width)) }
+    if ($entries.Count -and $S.Screen -eq 'list') { $header.Add((Get-TabLine $Width $stats)) }
     $header.Add('')
-    $chips = Get-Chips
+    $chips = Get-Chips $stats
     $status = if ($S.Toast -and [datetime]::Now -lt $S.ToastUntil) { TuiPaint Teal $S.Toast } else { '' }
     if (-not $entries.Count) {
         return New-TuiFrame -Width $Width -Height $Height -Header $header.ToArray() -Body (Get-EmptyBody ($Width - 4)) -Chips $chips -Status $status -Scroll $S.FileScroll
@@ -359,6 +403,7 @@ function Invoke-MoveNoAudio {
     $moved = 0; $failed = 0
     foreach ($e in (Get-ToMove)) {
         $m = Move-AudioCheckFile $e.Key
+        $e.Item = $null
         if ($m.Ok) { $e.Moved = $m.Destination; $e.MoveError = $null; $moved++ } else { $e.MoveError = $m.Error; $failed++ }
     }
     if ($failed) { Show-Toast "Moved $moved, $failed not moved (see the details)." } else { Show-Toast "$($G.Ok) Moved $moved file$(if ($moved -ne 1) { 's' }) to $($script:AudioCheckFolderName)\" }
@@ -409,7 +454,7 @@ function Invoke-ListKey([ConsoleKeyInfo]$Key) {
             if (Get-Pending) { Show-Toast 'Wait until the check finishes.' }
             else {
                 $again = Get-InTab 'Error'
-                foreach ($e in $again) { $e.Result = $null }
+                foreach ($e in $again) { Set-EntryResult $e $null }
                 Show-Toast $(if ($again.Count) { "Checking $($again.Count) again." } else { 'No errors to check again.' })
             }
         }
@@ -441,7 +486,7 @@ function ConvertTo-PreviewKey([string]$Name) {
 
 # ---- preview hook: one frame to stdout ----------------------------------------------------------
 if ($PreviewScreen) {
-    if ($PreviewScreen -ne 'loading') { foreach ($e in $entries) { $e.Result = Invoke-AudioCheckProbe $Ffprobe $e.Key $ProbeTimeoutSeconds } }
+    if ($PreviewScreen -ne 'loading') { foreach ($e in $entries) { Set-EntryResult $e (Invoke-AudioCheckProbe $Ffprobe $e.Key $ProbeTimeoutSeconds) } }
     if ($entries.Count) {
         $S.Sel.Index = [Math]::Min($PreviewIndex, $entries.Count - 1)
         [void](Sync-TuiSelection $S.Sel (Get-ListItems))
@@ -465,7 +510,7 @@ try {
         $changed = Update-Probes
         if ($S.Toast -and [datetime]::Now -ge $S.ToastUntil) { $S.Toast = $null; $changed = $true }
         $changed
-    } -Animate { (Get-Running).Count -gt 0 } -OnKey { param($key) Invoke-Key $key }
+    } -Animate { $Running.Count -gt 0 } -TickMilliseconds 250 -OnKey { param($key) Invoke-Key $key }
 } catch {
     $failure = $_
 } finally {
