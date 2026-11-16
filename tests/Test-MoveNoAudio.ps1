@@ -68,6 +68,12 @@ try {
 @echo off
 if "%FFPROBE_TEST_MODE%"=="nonzero" ( echo synthetic probe failure 1>&2 & exit /b 23 )
 if "%FFPROBE_TEST_MODE%"=="invalid" ( echo video & exit /b 0 )
+set DEEP=0
+echo %* | "%SystemRoot%\System32\find.exe" "-probesize" >nul && set DEEP=1
+if "%FFPROBE_TEST_MODE%%DEEP%"=="late1" ( type "%~dp0audio.json" & exit /b 0 )
+if "%FFPROBE_TEST_MODE%%DEEP%"=="late0" ( type "%~dp0noaudio.json" & exit /b 0 )
+if "%FFPROBE_TEST_MODE%%DEEP%"=="deepfail1" ( echo deep read failed 1>&2 & exit /b 5 )
+if "%FFPROBE_TEST_MODE%%DEEP%"=="deepfail0" ( type "%~dp0noaudio.json" & exit /b 0 )
 type "%~dp0%FFPROBE_TEST_MODE%.json"
 '@
     foreach ($p in @(@('audio', $audioJson), @('noaudio', $noAudioJson), @('ts', $tsJson))) { Set-Content -LiteralPath (Join-Path $shim "$($p[0]).json") -Value $p[1] -Encoding Ascii }
@@ -96,6 +102,22 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
     Check ($c.Code -eq 1 -and $c.Source -and $c.Out -match 'could not be read') 'unreadable output: error, not moved'
     $c = Invoke-Case 'audio' 'audio' -Move
     Check ($c.Code -eq 0 -and $c.Source -and $c.Out -match 'With audio \(1\)' -and $c.Out -match 'aac 2ch') 'audio: listed, not moved'
+    $c = Invoke-Case 'late' 'late' -Move
+    Check ($c.Code -eq 0 -and $c.Source -and $c.Out -match 'With audio \(1\)') 'audio found only by the deep read: not moved (Fable review)'
+    $c = Invoke-Case 'deepfail' 'deepfail' -Move
+    Check ($c.Code -eq 1 -and $c.Source -and $c.Out -match 'Errors \(1\)' -and $c.Out -match 'deeper read failed') 'deep read fails: error, not moved'
+
+    # Relative folder: relative to PowerShell's location (Fable review), and a drive root from "%V".
+    $rel = Join-Path $root 'rel'
+    New-Item -ItemType Directory -Force (Join-Path $rel 'sub') | Out-Null
+    Set-Content -LiteralPath (Join-Path $rel 'sub\x.mp4') -Value 'x' -NoNewline
+    $env:FFPROBE_TEST_MODE = 'audio'; $env:PATH = $shim
+    $out = (& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -Command "Set-Location -LiteralPath '$rel'; & '$script' -TargetDirectory sub -NonInteractive" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $env:PATH = $originalPath
+    Check ($out -match [regex]::Escape("Check Audio: $rel\sub (1 video file)")) 'relative folder resolves against the current location'
+    $drive = $root.Substring(0, 2)
+    $out = (& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory "$drive`"" -NonInteractive -Jobs 1 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Check ($out -match [regex]::Escape("Check Audio: $drive\ (")) 'drive root passed as  X:"  (Explorer %V) checks the root'
     $c = Invoke-Case 'ts' 'ts' -Move
     Check ($c.Code -eq 0 -and $c.Source -and $c.Out -match 'With audio \(1\)') 'ts program streams: audio'
     $c = Invoke-Case 'report' 'noaudio'
@@ -127,6 +149,10 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
     Check ($t -match 'No file with audio') 'empty group says so'
     $t = Plain (Preview 'D4,Escape')
     Check ($t -match '1 All 1 ' -and $t -notmatch 'Esc\] All') 'Esc steps back to All'
+    $env:FFPROBE_TEST_MODE = 'nonzero'
+    $t = Plain @(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory (Join-Path $root 'nonzero') -PreviewScreen list -Glyphs Unicode -PreviewKeys 'D4,r' 2>&1)
+    Check ($t -match 'Checking 1 again' -and $t -match '4 Errors 1') 'R rechecks the errors (Fable review: crashed in preview)'
+    $env:FFPROBE_TEST_MODE = 'noaudio'
     $t = Plain (Preview 'Escape')
     Check ($t -match 'Q quits') 'Esc on All never quits'
     Check ((Plain (Preview 'q')) -match 'QUIT after q') 'Q quits'

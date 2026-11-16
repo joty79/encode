@@ -59,7 +59,11 @@ $folderError = $null
 $Folder = $null
 $files = @()
 try {
-    $Folder = [IO.Path]::GetFullPath($TargetDirectory)
+    # Explorer's "%V" for a drive root arrives as  D:"  (the \" became a quote): drop the quote and
+    # keep the root. A relative path is relative to PowerShell's location, not the process folder.
+    $target = $TargetDirectory.Trim().TrimEnd('"')
+    if ($target -match '^[A-Za-z]:$') { $target += '\' }
+    $Folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($target)
     if (-not [IO.Directory]::Exists($Folder)) { throw "Folder not found: $Folder" }
     $files = Get-AudioCheckFiles $Folder
 } catch { $folderError = $_.Exception.Message }
@@ -77,17 +81,20 @@ if (-not $interactive -and -not $PreviewScreen) {
     if (-not $files.Count) { exit 0 }
     $groups = @{ Audio = [Collections.Generic.List[string]]::new(); NoAudio = [Collections.Generic.List[string]]::new(); Error = [Collections.Generic.List[string]]::new() }
     $failed = 0
-    $results = @{}
+    # Ordinal keys: a case-sensitive folder can hold A.mp4 and a.mp4.
+    $results = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     $scanner = Start-AudioCheckScanner $Ffprobe $MaxJobs $ProbeTimeoutSeconds
     try {
         foreach ($file in $files) { Add-AudioCheckScan $scanner $file.FullName }
-        while ($results.Count -lt $files.Count) {
-            foreach ($d in (Receive-AudioCheckResults $scanner 500)) { $results[$d.Path] = $d.Result }
-            if ($results.Count -lt $files.Count) { Start-Sleep -Milliseconds 20 }
+        $got = 0
+        while ($got -lt $files.Count -and (Test-AudioCheckScannerAlive $scanner)) {
+            foreach ($d in (Receive-AudioCheckResults $scanner 500)) { $results[$d.Path] = $d.Result; $got++ }
+            if ($got -lt $files.Count) { Start-Sleep -Milliseconds 20 }
         }
+        foreach ($d in (Receive-AudioCheckResults $scanner 100000)) { $results[$d.Path] = $d.Result }
     } finally { Stop-AudioCheckScanner $scanner }
     foreach ($file in $files) {
-        $r = $results[$file.FullName]
+        $r = if ($results.ContainsKey($file.FullName)) { $results[$file.FullName] } else { ConvertTo-AudioCheckResult -1 '' 'The check stopped before this file was read.' }
         switch ($r.Status) {
             'Audio' { $groups.Audio.Add("  $($file.Name)  [$((@($r.Audio | ForEach-Object { Format-AudioCheckTrack $_ })) -join ', ')]") }
             'NoAudio' {
@@ -117,7 +124,7 @@ $Dash = if ((Get-TuiGlyphMode) -eq 'Ascii') { '-' } else { '—' }
 
 # Group is kept with the result and Item caches the list row, so a frame never re-derives them.
 $entries = @(foreach ($file in $files) { @{ Key = $file.FullName; File = $file; Result = $null; Group = 'Pending'; Item = $null; Moved = $null; MoveError = $null } })
-$byKey = @{}
+$byKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
 foreach ($e in $entries) { $byKey[$e.Key] = $e; $e.Item = @{ Key = $e.Key; Search = $e.File.Name; Cells = $null; Entry = $e } }
 
 $Tabs = @(
@@ -164,6 +171,10 @@ function Get-ToMove {
 
 # ---- background reading: worker threads (lib\AudioCheck.ps1 scanner) --------------------------
 function Request-Check($Entry) {
+    if ($null -eq $Scanner) {  # previews: read it now, on this thread
+        Set-EntryResult $Entry (Invoke-AudioCheckProbe $Ffprobe $Entry.Key $ProbeTimeoutSeconds)
+        return
+    }
     Set-EntryResult $Entry $null
     Add-AudioCheckScan $Scanner $Entry.Key
     $script:Waiting++
@@ -177,6 +188,11 @@ function Update-Probes {
         $e = Get-Entry $d.Path
         if ($e) { Set-EntryResult $e $d.Result }
         $script:Waiting--; $S.ProbeDirty = $true
+    }
+    if ($script:Waiting -gt 0 -and -not (Test-AudioCheckScannerAlive $Scanner)) {
+        # Workers ended without answering (should not happen): never leave files "checking" forever.
+        foreach ($e in $entries) { if ($e.Group -eq 'Pending') { Set-EntryResult $e (ConvertTo-AudioCheckResult -1 '' 'The background check stopped before this file was read.') } }
+        $script:Waiting = 0; $S.ProbeDirty = $true
     }
     if (-not $S.ProbeDirty) { return $false }
     $now = [datetime]::Now
@@ -403,8 +419,9 @@ function Invoke-MoveNoAudio {
 }
 
 function Copy-Names {
-    $names = @(Get-InTab $S.Tab | ForEach-Object { $_.File.Name })
-    if (-not $names.Count) { Show-Toast 'Nothing to copy in this group.'; return }
+    # What the list shows: the group, narrowed by the filter when one is set.
+    $names = @(foreach ($k in $S.Sel.Keys) { $e = Get-Entry $k; if ($e) { $e.File.Name } })
+    if (-not $names.Count) { Show-Toast 'Nothing to copy in this list.'; return }
     try { Set-Clipboard -Value ($names -join [Environment]::NewLine); Show-Toast "$($G.Ok) Copied $($names.Count) file name$(if ($names.Count -ne 1) { 's' })" }
     catch { Show-Toast "Copy failed: $($_.Exception.Message)" }
 }

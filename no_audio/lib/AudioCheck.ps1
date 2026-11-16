@@ -34,8 +34,10 @@ function Get-AudioCheckParallelCount([string]$Folder) {
 
 # JSON output with the top-level "streams" list. The old text output also printed the program
 # copies of each stream for .ts/.m2ts, so "audio" came twice and the file was reported as an error.
-function Get-AudioCheckProbeArguments([string]$Path) {
-    @('-v', 'error', '-show_entries', 'stream=index,codec_type,codec_name,channels:stream_disposition=attached_pic:format=duration', '-of', 'json', $Path)
+# -Deep reads much further (200 MB / 200 s) before ffprobe decides which streams exist.
+function Get-AudioCheckProbeArguments([string]$Path, [switch]$Deep) {
+    $deepArgs = if ($Deep) { @('-probesize', '200M', '-analyzeduration', '200M') } else { @() }
+    @('-v', 'error') + $deepArgs + @('-show_entries', 'stream=index,codec_type,codec_name,channels:stream_disposition=attached_pic:format=duration', '-of', 'json', $Path)
 }
 
 function Get-AudioCheckFirstLines([string]$Text, [int]$Max = 6) {
@@ -99,19 +101,20 @@ function ConvertTo-AudioCheckResult([int]$ExitCode, [AllowNull()][string]$Stdout
     $result
 }
 
-# Synchronous probe (non-interactive mode and previews). Separate stdout/stderr: a warning on
-# stderr does not hide a good stream list.
-function Invoke-AudioCheckProbe([AllowNull()][string]$Ffprobe, [string]$Path, [int]$TimeoutSeconds = 60, $Track = $null) {
-    if (-not $Ffprobe) { return ConvertTo-AudioCheckResult -1 '' 'ffprobe was not found on PATH.' }
+# One ffprobe run. Separate stdout/stderr: a warning on stderr does not hide a good stream list.
+# $Track/$Token: a scanner registers the process so its stop can kill it; a process that started
+# just after the stop is killed here.
+function Invoke-AudioCheckProbeOnce([string]$Ffprobe, [string]$Path, [int]$TimeoutSeconds, [switch]$Deep, $Track = $null, $Token = $null) {
     $proc = $null
     try {
         $psi = [Diagnostics.ProcessStartInfo]::new($Ffprobe)
-        foreach ($a in (Get-AudioCheckProbeArguments $Path)) { $psi.ArgumentList.Add($a) }
+        foreach ($a in (Get-AudioCheckProbeArguments $Path -Deep:$Deep)) { $psi.ArgumentList.Add($a) }
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
         $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
         $proc = [Diagnostics.Process]::Start($psi)
-        if ($null -ne $Track) { [void]$Track.TryAdd($proc.Id, $proc) }  # so a scanner stop can kill it
+        if ($null -ne $Track) { [void]$Track.TryAdd($proc.Id, $proc) }
+        if ($null -ne $Token -and $Token.IsCancellationRequested) { try { $proc.Kill($true) } catch { } }
         $out = $proc.StandardOutput.ReadToEndAsync(); $err = $proc.StandardError.ReadToEndAsync()
         if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
             try { $proc.Kill($true) } catch { }
@@ -122,7 +125,35 @@ function Invoke-AudioCheckProbe([AllowNull()][string]$Ffprobe, [string]$Path, [i
     } catch {
         ConvertTo-AudioCheckResult -1 '' "ffprobe could not start: $($_.Exception.Message)"
     } finally {
-        if ($null -ne $Track -and $null -ne $proc) { $gone = $null; [void]$Track.TryRemove($proc.Id, [ref]$gone) }
+        if ($null -ne $proc) {
+            if ($null -ne $Track) { $gone = $null; [void]$Track.TryRemove($proc.Id, [ref]$gone) }
+            $proc.Dispose()
+        }
+    }
+}
+
+<#
+    Probe one file. A "no audio" answer is checked again with -Deep before it counts: ffprobe
+    decides which streams exist from the first 5 MB / 5 s, and a file whose sound starts later
+    (an FLV with audio from 0:40, found by the Fable review 2026-11-16) looked silent and would
+    have been moved. Only "no audio" candidates pay for the deep read.
+#>
+function Invoke-AudioCheckProbe([AllowNull()][string]$Ffprobe, [string]$Path, [int]$TimeoutSeconds = 60, $Track = $null, $Token = $null) {
+    if (-not $Ffprobe) { return ConvertTo-AudioCheckResult -1 '' 'ffprobe was not found on PATH.' }
+    $first = Invoke-AudioCheckProbeOnce $Ffprobe $Path $TimeoutSeconds -Track $Track -Token $Token
+    if ($first.Status -ne 'NoAudio') { return $first }
+    $deep = Invoke-AudioCheckProbeOnce $Ffprobe $Path $TimeoutSeconds -Deep -Track $Track -Token $Token
+    switch ($deep.Status) {
+        'NoAudio' { return $deep }
+        'Audio' {
+            $note = 'Audio found only by a deeper read (it starts late in the file).'
+            $deep.Warning = if ($deep.Warning) { "$note`n$($deep.Warning)" } else { $note }
+            return $deep
+        }
+        default {
+            $deep.Error = "The quick read found no audio, and the deeper read failed:`n$($deep.Error)"
+            return $deep
+        }
     }
 }
 
@@ -154,7 +185,9 @@ function Start-AudioCheckScanner([AllowNull()][string]$Ffprobe, [int]$Workers, [
         $path = $null
         while (-not $Token.IsCancellationRequested) {
             if ($Todo.TryDequeue([ref]$path)) {
-                $result = Invoke-AudioCheckProbe $Ffprobe $path $Timeout $Track
+                # Every path gets exactly one result, so a waiting caller can never hang on it.
+                try { $result = Invoke-AudioCheckProbe $Ffprobe $path $Timeout $Track $Token }
+                catch { $result = ConvertTo-AudioCheckResult -1 '' "Check failed: $($_.Exception.Message)" }
                 if (-not $Token.IsCancellationRequested) { $Done.Enqueue(@{ Path = $path; Result = $result }) }
             } else { [void]$Token.WaitHandle.WaitOne(20) }
         }
@@ -169,6 +202,12 @@ function Start-AudioCheckScanner([AllowNull()][string]$Ffprobe, [int]$Workers, [
 }
 
 function Add-AudioCheckScan($Scanner, [string]$Path) { $Scanner.Todo.Enqueue($Path) }
+
+# $false when every worker has ended (they only end on a stop or a crash), so nothing more will come.
+function Test-AudioCheckScannerAlive($Scanner) {
+    foreach ($s in $Scanner.Shells) { if (-not $s.Handle.IsCompleted) { return $true } }
+    $false
+}
 
 function Receive-AudioCheckResults($Scanner, [int]$Max = 50) {
     $list = [Collections.Generic.List[object]]::new()
@@ -187,6 +226,7 @@ function Stop-AudioCheckScanner($Scanner) {
         $left = [int][Math]::Max(0, ($until - [datetime]::Now).TotalMilliseconds)
         try { [void]$s.Handle.AsyncWaitHandle.WaitOne($left) } catch { }
     }
+    foreach ($p in @($Scanner.Track.Values)) { try { $p.Kill($true) } catch { } }  # started during the wait
     foreach ($s in $Scanner.Shells) { try { $s.PS.Dispose() } catch { } }
     try { $Scanner.Pool.Dispose() } catch { }
 }
