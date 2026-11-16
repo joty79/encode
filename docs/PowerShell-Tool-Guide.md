@@ -157,7 +157,7 @@ Windows installation.
 
 | Script | What it is for | Status and previous-goal change |
 | --- | --- | --- |
-| `no_audio\Move-NoAudio.ps1` | Scans one folder and moves videos with no audio stream into `no_audio`. | **Safety-tested; unchanged in the pasted goal.** Earlier hardening ensures probe uncertainty/failure never means “no audio”, refuses destination collisions and preserves the source on move failure. |
+| `no_audio\Move-NoAudio.ps1` | Check Audio (ClaudeTui, 2026-11-16): checks the videos in one folder and shows them in three groups (With audio, No audio, Errors), each on its own tab; `M` moves the No audio files into `no_audio` after a confirmation. `-NonInteractive` prints the groups, `-Move` also moves. | **Safety-tested** (`tests\Test-MoveNoAudio.ps1`). Probe uncertainty/failure never means “no audio”; a file needs a video stream and no audio stream to be moved; destination collisions are refused and the source is kept on move failure. |
 
 ## Environment tool
 
@@ -169,7 +169,7 @@ Windows installation.
 
 | Test script | What it protects | Added/changed in the pasted goal? |
 | --- | --- | --- |
-| `tests\Move-NoAudio.FailureAndCollisionSafety.Tests.ps1` | Probe launch/nonzero/invalid output, valid audio/no-audio and destination collision behavior. | No; earlier test. |
+| `tests\Test-MoveNoAudio.ps1` | Check Audio: classification (incl. `.ts` program streams, warnings, cover-only), move safety, non-interactive report/exit codes, screen previews and real ffmpeg samples. | Replaced `Move-NoAudio.FailureAndCollisionSafety.Tests.ps1` on 2026-11-16. |
 | `tests\Test-ConvertSmartImageSafety.ps1` | Static/animated conversion, timing, validation, collisions, mixed folders and invalid inputs. | No; immediately preceding image-converter audit. |
 | `tests\Test-DetectBadCutsReal.ps1` | Real aligned/misaligned/invalid cuts, healthy full decode and deliberately corrupt H.264 decode. | **Removed 2026-11-12** with the script. |
 | `tests\Test-MergeMp4SrtSafety.ps1` | MP4+SRT→MKV tracks, source preservation, collision, missing SRT and invalid media. | No; earlier test. |

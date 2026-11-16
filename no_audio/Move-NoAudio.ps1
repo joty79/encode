@@ -1,88 +1,479 @@
+#Requires -Version 7.2
+<#
+.SYNOPSIS
+    Check Audio: which videos in a folder have sound, which have none, and which cannot be read.
+
+.DESCRIPTION
+    Reads every video file directly inside the folder with ffprobe (a few at a time, in the
+    background) and sorts it into three groups, each on its own tab: With audio, No audio and
+    Errors. M moves the "No audio" files into a no_audio subfolder after a confirmation.
+
+    A file is "No audio" only when ffprobe read it and found video streams and no audio stream.
+    A failed, timed-out or unclear read is an error and the file is never moved. A destination
+    that already exists is never replaced.
+
+    UI: pinned ClaudeTui template (lib\ClaudeTui.psm1). Canonical source:
+    D:\Users\joty79\scripts\ClaudeTui (repo joty79/ClaudeTui).
+
+.PARAMETER TargetDirectory
+    The folder to check. The Explorer context menu passes "%V". Default: the current folder.
+
+.PARAMETER NonInteractive
+    Print the three groups as plain text instead of the interactive screen. This is also the
+    behavior when input or output is redirected. Exit code 1 when a file could not be read or moved.
+
+.PARAMETER Move
+    Non-interactive only: also move the "No audio" files into the no_audio subfolder.
+
+.PARAMETER Glyphs
+    Nerd (Windows Terminal default), Unicode or Ascii.
+
+.PARAMETER PreviewScreen
+    Test hook: render one screen to stdout at PreviewWidth x PreviewHeight and exit.
+#>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$false)]
-    [string]$TargetDirectory = $PWD
+    [Parameter(Position = 0)][Alias('Path')][string]$TargetDirectory = $PWD,
+    [switch]$NonInteractive,
+    [switch]$Move,
+    [ValidateSet('Auto', 'Nerd', 'Unicode', 'Ascii')][string]$Glyphs = 'Auto',
+    [ValidateSet('list', 'loading', 'file')][string]$PreviewScreen,
+    [int]$PreviewWidth = 120,
+    [int]$PreviewHeight = 34,
+    [int]$PreviewIndex = 0,
+    [string]$PreviewKeys = ''
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'lib\AudioCheck.ps1')
+
+$ffprobeCommand = Get-Command ffprobe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+$Ffprobe = if ($ffprobeCommand) { $ffprobeCommand.Source } else { $null }
+
+$folderError = $null
+$Folder = $null
+$files = @()
+try {
+    $Folder = [IO.Path]::GetFullPath($TargetDirectory)
+    if (-not [IO.Directory]::Exists($Folder)) { throw "Folder not found: $Folder" }
+    $files = Get-AudioCheckFiles $Folder
+} catch { $folderError = $_.Exception.Message }
+
+# ---- non-interactive: the three groups as text, honest exit code ----------------------------
+$interactive = -not $NonInteractive -and -not $Move -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
+if (-not $interactive -and -not $PreviewScreen) {
+    if ($folderError) { Write-Warning $folderError; exit 1 }
+    Write-Output "Check Audio: $Folder ($($files.Count) video file$(if ($files.Count -ne 1) { 's' }))"
+    if (-not $files.Count) { exit 0 }
+    $groups = @{ Audio = [Collections.Generic.List[string]]::new(); NoAudio = [Collections.Generic.List[string]]::new(); Error = [Collections.Generic.List[string]]::new() }
+    $failed = 0
+    foreach ($file in $files) {
+        $r = Invoke-AudioCheckProbe $Ffprobe $file.FullName
+        switch ($r.Status) {
+            'Audio' { $groups.Audio.Add("  $($file.Name)  [$((@($r.Audio | ForEach-Object { Format-AudioCheckTrack $_ })) -join ', ')]") }
+            'NoAudio' {
+                $line = "  $($file.Name)"
+                if ($Move) {
+                    $m = Move-AudioCheckFile $file.FullName
+                    if ($m.Ok) { $line += "  -> moved to $($script:AudioCheckFolderName)\" } else { $line += "  -> NOT moved: $($m.Error)"; $failed++ }
+                }
+                $groups.NoAudio.Add($line)
+            }
+            default { $groups.Error.Add("  $($file.Name): $(($r.Error -split "`n") -join ' / ')"); $failed++ }
+        }
+    }
+    foreach ($g in @(@('With audio', 'Audio'), @('No audio', 'NoAudio'), @('Errors', 'Error'))) {
+        Write-Output ''
+        Write-Output "$($g[0]) ($($groups[$g[1]].Count))"
+        foreach ($l in $groups[$g[1]]) { Write-Output $l }
+    }
+    exit $(if ($failed) { 1 } else { 0 })
+}
+
+# ---- interactive ------------------------------------------------------------------------------
+Import-Module (Join-Path $PSScriptRoot 'lib\ClaudeTui.psm1') -Force
+Initialize-TuiGlyphs -Mode $Glyphs
+$G = $TuiGlyph
+$Dash = if ((Get-TuiGlyphMode) -eq 'Ascii') { '-' } else { '—' }
+$MaxJobs = 3
+$ProbeTimeoutSeconds = 60
+
+$entries = @(foreach ($file in $files) { @{ Key = $file.FullName; File = $file; Result = $null; Job = $null; Lines = $null; Started = $null; Moved = $null; MoveError = $null } })
+$byKey = @{}
+foreach ($e in $entries) { $byKey[$e.Key] = $e }
+
+$Tabs = @(
+    @{ Id = 'All'; Label = 'All'; Accent = 'Violet' }
+    @{ Id = 'Audio'; Label = 'With audio'; Accent = 'Green' }
+    @{ Id = 'NoAudio'; Label = 'No audio'; Accent = 'Amber' }
+    @{ Id = 'Error'; Label = 'Errors'; Accent = 'Red' }
+)
+$S = @{
+    Screen = 'list'; Tab = 'All'; Current = $null; Confirm = $false
+    Sel = (New-TuiSelection); ListScroll = (New-TuiScroll); FileScroll = (New-TuiScroll)
+    Toast = $null; ToastUntil = [datetime]::MinValue
+}
+
+function Show-Toast([string]$Text) { $S.Toast = $Text; $S.ToastUntil = [datetime]::Now.AddSeconds(4) }
+function Get-Entry([string]$Key) { if ($Key -and $byKey.ContainsKey($Key)) { $byKey[$Key] } else { $null } }
+function Get-Running { , @($entries | Where-Object { $null -ne $_.Job }) }
+function Get-Group($Entry) { if ($null -eq $Entry.Result) { 'Pending' } else { $Entry.Result.Status } }
+function Get-InTab([string]$Tab) { , @($entries | Where-Object { $Tab -eq 'All' -or (Get-Group $_) -eq $Tab }) }
+function Get-Pending { @($entries | Where-Object { $null -eq $_.Result }).Count }
+function Get-ToMove { , @($entries | Where-Object { (Get-Group $_) -eq 'NoAudio' -and -not $_.Moved }) }
+
+# ---- background reading: a few ffprobe processes, the file in view first ---------------------
+function Complete-Entry($Entry, [int]$ExitCode, [string]$Stdout, [string]$Stderr) {
+    $Entry.Result = ConvertTo-AudioCheckResult $ExitCode $Stdout $Stderr $Entry.Key
+    $Entry.Job = $null; $Entry.Lines = $null
+}
+
+function Update-Probes {
+    $changed = $false
+    foreach ($e in (Get-Running)) {
+        foreach ($l in (Receive-TuiProcessLines $e.Job)) { $e.Lines.Add($l) }
+        if ($e.Job.Done) { Complete-Entry $e $e.Job.ExitCode ($e.Lines -join "`n") $e.Job.StdErr; $changed = $true }
+        elseif (([datetime]::Now - $e.Started).TotalSeconds -gt $ProbeTimeoutSeconds) {
+            Stop-TuiProcess $e.Job -GraceMilliseconds 0
+            Complete-Entry $e -1 '' "ffprobe did not finish within $ProbeTimeoutSeconds seconds."
+            $changed = $true
+        }
+    }
+    $free = $MaxJobs - (Get-Running).Count
+    if ($free -le 0) { return $changed }
+    $queue = [Collections.Generic.List[object]]::new()
+    $first = Get-Entry $(if ($S.Screen -eq 'file') { $S.Current } else { $S.Sel.Current })
+    if ($first -and $null -eq $first.Result -and $null -eq $first.Job) { $queue.Add($first) }
+    foreach ($e in $entries) { if ($queue.Count -ge $free) { break }; if ($null -eq $e.Result -and $null -eq $e.Job -and $e -ne $first) { $queue.Add($e) } }
+    foreach ($e in $queue) {
+        if (-not $Ffprobe) { Complete-Entry $e -1 '' 'ffprobe was not found on PATH.'; $changed = $true; continue }
+        try {
+            $e.Lines = [Collections.Generic.List[string]]::new()
+            $e.Started = [datetime]::Now
+            $e.Job = Start-TuiProcess $Ffprobe (Get-AudioCheckProbeArguments $e.File.FullName)
+        } catch { Complete-Entry $e -1 '' "ffprobe could not start: $($_.Exception.Message)"; $changed = $true }
+    }
+    $changed
+}
+
+function Stop-Probes { foreach ($e in (Get-Running)) { Stop-TuiProcess $e.Job -GraceMilliseconds 0 } }
+
+# ---- text pieces --------------------------------------------------------------------------------
+function Safe([string]$Text) { ConvertTo-TuiSafeText $Text -SingleLine }
+
+function Get-ResultCell($Entry) {
+    if ($null -eq $Entry.Result) { return TuiPaint Violet "$(TuiSpinner) checking" }
+    if ($Entry.MoveError) { return TuiPaint Red "$($G.Bad) not moved" }
+    if ($Entry.Moved) { return TuiPaint Teal "$($G.Ok) moved" }
+    switch ($Entry.Result.Status) {
+        'Audio' { if ($Entry.Result.Warning) { TuiPaint Green "$($G.Ok) audio $(TuiPaint Amber $G.Warn)" } else { TuiPaint Green "$($G.Ok) audio" } }
+        'NoAudio' { TuiPaint Amber "$($G.Dot) no audio" }
+        default { TuiPaint Red "$($G.Bad) error" }
+    }
+}
+
+function Get-AudioCell($Entry) {
+    $r = $Entry.Result
+    if ($null -eq $r) { return TuiPaint Dim $G.Ellipsis }
+    if (-not $r.Audio.Count) { return TuiPaint Dim $Dash }
+    $text = TuiPaint Text (Safe (Format-AudioCheckTrack $r.Audio[0]))
+    if ($r.Audio.Count -gt 1) { $text += TuiPaint Dim " +$($r.Audio.Count - 1)" }
+    $text
+}
+
+# ---- tabs ---------------------------------------------------------------------------------------
+function Get-TabLine([int]$Width) {
+    $parts = for ($i = 0; $i -lt $Tabs.Count; $i++) {
+        $t = $Tabs[$i]
+        $count = (Get-InTab $t.Id).Count
+        $text = " $($i + 1) $($t.Label) $count "
+        if ($t.Id -eq $S.Tab) { TuiBanner $t.Accent $text (TuiWidth $text) }
+        elseif ($count -eq 0 -and $t.Id -ne 'All') { TuiPaint Dim $text }
+        else { "$(TuiPaint $t.Accent " $($i + 1)") $(TuiPaint Text $t.Label) $(TuiPaint Muted "$count ")" }
+    }
+    TuiFit (" " + ($parts -join ' ')) $Width
+}
+
+function Set-Tab([string]$Id) {
+    if ($S.Tab -eq $Id) { return }
+    $S.Tab = $Id; $S.Sel.Index = 0; $S.Sel.Current = $null; $S.ListScroll.Offset = 0
+}
+
+function Step-Tab([int]$By) {
+    $at = [Array]::IndexOf(@($Tabs | ForEach-Object { $_.Id }), $S.Tab)
+    Set-Tab $Tabs[($at + $By + $Tabs.Count) % $Tabs.Count].Id
+}
+
+# ---- list and details ---------------------------------------------------------------------------
+$ListColumns = @(
+    @{ Title = 'Result'; Width = 12 }, @{ Title = 'File'; Width = 0 },
+    @{ Title = 'Audio'; Width = 12; HideBelow = 64 },
+    @{ Title = 'Length'; Width = 8; Align = 'Right'; HideBelow = 56 },
+    @{ Title = 'Size'; Width = 9; Align = 'Right'; HideBelow = 72 }
 )
 
-# Καθορισμός των τύπων αρχείων βίντεο προς έλεγχο
-$videoExtensions = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.ts', '.m2ts')
-
-if (-not (Test-Path -LiteralPath $TargetDirectory)) {
-    Write-Error "Η διαδρομή δεν βρέθηκε: $TargetDirectory"
-    exit
+function Get-ListItems {
+    $items = foreach ($e in (Get-InTab $S.Tab)) {
+        $r = $e.Result
+        $tone = if ($r -and $r.Status -eq 'Error') { 'Red' } else { 'Text' }
+        $dur = if ($r) { Format-AudioCheckDuration $r.Duration } else { '' }
+        @{
+            Key = $e.Key; Search = $e.File.Name
+            Cells = @((Get-ResultCell $e), (TuiPaint $tone (Safe $e.File.Name)), (Get-AudioCell $e),
+                (TuiPaint Muted $(if ($dur) { $dur } else { $Dash })), (TuiPaint Muted (Format-AudioCheckSize $e.File.Length)))
+        }
+    }
+    , @($items)
 }
 
-# Εύρεση αρχείων βίντεο στον επιλεγμένο φάκελο
-$files = @(Get-ChildItem -LiteralPath $TargetDirectory -File | Where-Object { $videoExtensions -contains $_.Extension.ToLower() })
-
-if ($files.Count -eq 0) {
-    Write-Host "Δεν βρέθηκαν αρχεία βίντεο."
-    exit
+function Add-Wrapped($Rows, [string]$Text, [string]$Tone, [int]$Inner, [string]$Indent = '') {
+    foreach ($line in ($Text -split "`n")) {
+        foreach ($w in (TuiWrap (ConvertTo-TuiSafeText $line -SingleLine) ($Inner - $Indent.Length))) { $Rows.Add("$Indent$(TuiPaint $Tone $w)") }
+    }
 }
 
-foreach ($file in $files) {
-    # Ορίσματα για το ffprobe
-    $ffprobeArgs = @(
-        "-v", "error",
-        "-select_streams", "a:0",
-        "-show_entries", "stream=codec_type",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        $file.FullName
-    )
-    
-    # Εκτέλεση ffprobe και λήψη του αποτελέσματος. Αποτυχία probing δεν
-    # ισοδυναμεί με αρχείο χωρίς ήχο, οπότε σε κάθε αβέβαιο αποτέλεσμα
-    # αφήνουμε το αρχείο ανέγγιχτο.
-    try {
-        $output = & ffprobe @ffprobeArgs 2>&1
-        $ffprobeExitCode = $LASTEXITCODE
+function Get-DetailRows($Entry, [int]$Inner) {
+    $rows = [Collections.Generic.List[string]]::new()
+    if ($null -eq $Entry) { $rows.Add((TuiPaint Dim 'Nothing selected.')); return , $rows.ToArray() }
+    $r = $Entry.Result
+    if ($null -eq $r) { $rows.Add("$(TuiPaint Violet (TuiSpinner)) $(TuiPaint Muted 'Checking')"); return , $rows.ToArray() }
+    switch ($r.Status) {
+        'Audio' { $rows.Add((TuiBold Green "$($G.Ok) Has audio $($G.Sep) $($r.Audio.Count) track$(if ($r.Audio.Count -ne 1) { 's' })")) }
+        'NoAudio' { $rows.Add((TuiBold Amber "$($G.Dot) No audio track")) }
+        default { $rows.Add((TuiBold Red "$($G.Bad) Cannot read this file")) }
     }
-    catch {
-        Write-Error "Αποτυχία εκκίνησης ffprobe για '$($file.Name)': $($_.Exception.Message). Το αρχείο δεν μετακινήθηκε."
-        continue
+    if ($r.Status -ne 'Error') {
+        $rows.Add('')
+        foreach ($t in $r.Audio) { $rows.Add((TuiKV $(if ($t -eq $r.Audio[0]) { 'Audio' } else { '' }) "$(TuiPaint Dim "#$($t.Index)") $(TuiPaint Text (Safe (Format-AudioCheckTrack $t)))")) }
+        $rows.Add((TuiKV 'Video' (TuiPaint Text "$($r.Video) stream$(if ($r.Video -ne 1) { 's' })")))
+        $dur = Format-AudioCheckDuration $r.Duration
+        if ($dur) { $rows.Add((TuiKV 'Length' (TuiPaint Text $dur))) }
     }
+    $rows.Add((TuiKV 'Size' (TuiPaint Text (Format-AudioCheckSize $Entry.File.Length))))
+    if ($Entry.Moved) { $rows.Add(''); $rows.Add((TuiPaint Teal "$($G.Ok) Moved to:")); Add-Wrapped $rows $Entry.Moved 'Muted' $Inner '  ' }
+    if ($Entry.MoveError) { $rows.Add(''); $rows.Add((TuiPaint Red "$($G.Bad) Not moved:")); Add-Wrapped $rows $Entry.MoveError 'Text' $Inner '  ' }
+    if ($r.Error) { $rows.Add(''); $rows.Add((TuiPaint Red 'ffprobe:')); Add-Wrapped $rows $r.Error 'Text' $Inner '  ' }
+    if ($r.Warning) { $rows.Add(''); $rows.Add((TuiPaint Amber "$($G.Warn) ffprobe warnings:")); Add-Wrapped $rows $r.Warning 'Muted' $Inner '  ' }
+    , $rows.ToArray()
+}
 
-    if ($ffprobeExitCode -ne 0) {
-        $errorText = ($output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
-        Write-Error "Το ffprobe απέτυχε για '$($file.Name)' με exit code $ffprobeExitCode. $($errorText.Trim()) Το αρχείο δεν μετακινήθηκε."
-        continue
+function Get-ConfirmLines([int]$Width) {
+    $n = (Get-ToMove).Count
+    , @((TuiBanner Amber "  $($G.Alert)  Move $n file$(if ($n -ne 1) { 's' }) with no audio into $($script:AudioCheckFolderName)\ ?  Enter moves, Esc cancels." $Width), '')
+}
+
+function Get-ListBody([int]$Width, [int]$Height) {
+    $out = [Collections.Generic.List[string]]::new()
+    if ($S.Confirm) { foreach ($l in (Get-ConfirmLines $Width)) { $out.Add($l) }; $Height -= 2 }
+    $top = $out.Count
+    $items = Get-ListItems
+    [void](Sync-TuiSelection $S.Sel $items)
+    $listLines = Get-TuiListHeight $S.Sel
+    $layout = Get-TuiDetailLayout $Width $Height $listLines 0 -ListShare 0.6
+    $current = Get-Entry $S.Sel.Current
+    $details = Get-DetailRows $current ($layout.DetailWidth - 4)
+    $layout = Get-TuiDetailLayout $Width $Height $listLines $details.Count -ListShare 0.6
+    $tab = $Tabs | Where-Object { $_.Id -eq $S.Tab }
+    $empty = switch ($S.Tab) { 'Audio' { 'No file with audio' } 'NoAudio' { 'No file without audio' } 'Error' { 'No errors' } default { 'No video files in this folder' } }
+    $list = TuiList $ListColumns $items $S.Sel ($layout.ListWidth - 4) -MaxRows ($layout.ListHeight - 2) -NoMarks -Empty $empty -Accent $tab.Accent
+    $listCard = TuiCard $tab.Label $G.List $tab.Accent $list $layout.ListWidth -Footer (Get-TuiListStatus $S.Sel) -Height $layout.ListHeight
+    $title = if ($current) { Safe $current.File.Name } else { 'Details' }
+    $accent = if ($current -and $current.Result) { switch ($current.Result.Status) { 'Audio' { 'Green' } 'NoAudio' { 'Amber' } default { 'Red' } } } else { 'Violet' }
+    $detailCard = TuiCard $title $G.Audio $accent $details $layout.DetailWidth -Height $layout.DetailHeight
+    if ($layout.SideBySide) { foreach ($l in (TuiColumns $listCard $layout.ListWidth $detailCard $layout.DetailWidth)) { $out.Add($l) } }
+    else {
+        foreach ($l in $listCard) { $out.Add($l) }
+        if ($layout.DetailHeight -gt 0) { $out.Add(''); foreach ($l in $detailCard) { $out.Add($l) } }
     }
+    $focus = if ($S.Sel.Line -ge 0) { $top + 1 + $S.Sel.Line } else { -1 }
+    @{ Lines = $out.ToArray(); Focus = $focus }
+}
 
-    $outputText = ($output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
-    $outputText = $outputText.Trim()
+function Get-FileBody($Entry, [int]$Width) {
+    $out = [Collections.Generic.List[string]]::new()
+    foreach ($l in (TuiCard (Safe $Entry.File.Name) $G.Audio 'Violet' (Get-DetailRows $Entry ($Width - 4)) $Width)) { $out.Add($l) }
+    $out.Add('')
+    foreach ($w in (TuiWrap (Safe $Entry.File.FullName) $Width)) { $out.Add((TuiPaint Dim $w)) }
+    , $out.ToArray()
+}
 
-    if (-not [string]::IsNullOrEmpty($outputText) -and
-        -not [string]::Equals($outputText, "audio", [StringComparison]::Ordinal)) {
-        Write-Error "Το ffprobe επέστρεψε μη αναμενόμενο αποτέλεσμα για '$($file.Name)': '$outputText'. Το αρχείο δεν μετακινήθηκε."
-        continue
-    }
-
-    $hasAudio = [string]::Equals($outputText, "audio", [StringComparison]::Ordinal)
-    
-    if (-not $hasAudio) {
-        Write-Host "🔸 Μετακίνηση (Χωρίς Ήχο): $($file.Name)" -ForegroundColor Yellow
-        
-        $noAudioPath = Join-Path -Path $file.DirectoryName -ChildPath "no_audio"
-        
-        # Δημιουργία του φακέλου αν δεν υπάρχει
-        if (-not (Test-Path -LiteralPath $noAudioPath)) {
-            New-Item -ItemType Directory -Path $noAudioPath | Out-Null
-        }
-        
-        $destination = Join-Path -Path $noAudioPath -ChildPath $file.Name
-
-        if (Test-Path -LiteralPath $destination) {
-            Write-Error "Ο προορισμός υπάρχει ήδη και δεν θα αντικατασταθεί: $destination. Το αρχείο δεν μετακινήθηκε."
-            continue
-        }
-
-        try {
-            Move-Item -LiteralPath $file.FullName -Destination $destination -ErrorAction Stop
-        }
-        catch {
-            Write-Error "Αποτυχία μετακίνησης του '$($file.Name)': $($_.Exception.Message)"
-        }
+function Get-EmptyBody([int]$Width) {
+    $out = [Collections.Generic.List[string]]::new()
+    if ($folderError) {
+        $out.Add((TuiBanner Red "  $($G.Bad)  CANNOT OPEN THE FOLDER" $Width)); $out.Add('')
+        foreach ($l in (TuiWrap (Safe $folderError) $Width)) { $out.Add((TuiPaint Text $l)) }
     } else {
-        Write-Host "✅ Έχει Ήχο: $($file.Name)" -ForegroundColor Green
+        $out.Add((TuiBanner Amber "  $($G.Info)  NO VIDEO FILES IN THIS FOLDER" $Width)); $out.Add('')
+        foreach ($l in (TuiWrap "Checked: $($script:AudioCheckExtensions -join ' ')" $Width)) { $out.Add((TuiPaint Muted $l)) }
+        $out.Add((TuiPaint Muted 'Subfolders are not searched.'))
     }
+    , $out.ToArray()
+}
+
+# ---- frame --------------------------------------------------------------------------------------
+function Get-Chips {
+    if (-not $entries.Count) { return , @((TuiChip 'Q' 'Quit' 'Red')) }
+    if ($S.Screen -eq 'file') { return , @((TuiChip 'Esc' 'Back' 'Violet'), (TuiChip 'Q' 'Quit' 'Red')) }
+    if ($S.Confirm) { return , @((TuiChip 'Enter' 'Move' 'Amber'), (TuiChip 'Esc' 'Cancel' 'Violet')) }
+    if ($S.Sel.Editing) { return , @((TuiChip "$($G.Up)$($G.Down)" 'Select' 'Violet'), (TuiChip 'Enter' 'Keep filter' 'Teal'), (TuiChip 'Esc' 'Clear filter' 'Red')) }
+    $toMove = (Get-ToMove).Count
+    $pending = Get-Pending
+    $errors = (Get-InTab 'Error').Count
+    $chips = @(
+        (TuiChip '1-4' 'Group' 'Violet'), (TuiChip 'Enter' 'Details' 'Green'),
+        (TuiChip 'M' $(if ($toMove) { "Move $toMove to $($script:AudioCheckFolderName)" } else { 'Move' }) 'Amber' -Disabled:($toMove -eq 0 -or $pending -gt 0)),
+        (TuiChip 'C' 'Copy names' 'Teal'), (TuiChip 'F' 'Filter' 'Blue'),
+        (TuiChip 'R' 'Recheck errors' 'Pink' -Disabled:($errors -eq 0 -or $pending -gt 0))
+    )
+    if ($S.Sel.Filter) { $chips += TuiChip 'Esc' 'Clear filter' 'Violet' }
+    elseif ($S.Tab -ne 'All') { $chips += TuiChip 'Esc' 'All' 'Violet' }
+    , @($chips + (TuiChip 'Q' 'Quit' 'Red'))
+}
+
+function Get-Screen([int]$Width, [int]$Height) {
+    $leaf = if ($Folder) { Split-Path $Folder -Leaf } else { '' }
+    $name = Safe $(if ($leaf) { $leaf } elseif ($Folder) { $Folder } else { $TargetDirectory })
+    $identity = "$(TuiBold Text $name)$(TuiPaint Dim "  $($G.Sep)  $($entries.Count) video file$(if ($entries.Count -ne 1) { 's' })")"
+    $pending = Get-Pending
+    if ($pending) { $identity += TuiPaint Violet "  $($G.Sep)  $(TuiSpinner) checked $($entries.Count - $pending) of $($entries.Count)" }
+    elseif ($entries.Count) { $identity += TuiPaint Green "  $($G.Sep)  $($G.Ok) all checked" }
+    $header = [Collections.Generic.List[string]]::new()
+    $header.Add((TuiGradient "  $($G.Audio)  CHECK AUDIO" $Width)); $header.Add((TuiFit " $identity" $Width))
+    if ($entries.Count -and $S.Screen -eq 'list') { $header.Add((Get-TabLine $Width)) }
+    $header.Add('')
+    $chips = Get-Chips
+    $status = if ($S.Toast -and [datetime]::Now -lt $S.ToastUntil) { TuiPaint Teal $S.Toast } else { '' }
+    if (-not $entries.Count) {
+        return New-TuiFrame -Width $Width -Height $Height -Header $header.ToArray() -Body (Get-EmptyBody ($Width - 4)) -Chips $chips -Status $status -Scroll $S.FileScroll
+    }
+    if ($S.Screen -eq 'file') {
+        return New-TuiFrame -Width $Width -Height $Height -Header $header.ToArray() -Body (Get-FileBody (Get-Entry $S.Current) ($Width - 4)) -Chips $chips -Status $status -Scroll $S.FileScroll
+    }
+    $bodyHeight = Get-TuiBodyHeight $Width $Height $header.Count $chips
+    $view = Get-ListBody ($Width - 4) $bodyHeight
+    New-TuiFrame -Width $Width -Height $Height -Header $header.ToArray() -Body $view.Lines -Chips $chips -Status $status -Scroll $S.ListScroll -FocusRow $view.Focus
+}
+
+# ---- actions ------------------------------------------------------------------------------------
+function Invoke-MoveNoAudio {
+    $moved = 0; $failed = 0
+    foreach ($e in (Get-ToMove)) {
+        $m = Move-AudioCheckFile $e.Key
+        if ($m.Ok) { $e.Moved = $m.Destination; $e.MoveError = $null; $moved++ } else { $e.MoveError = $m.Error; $failed++ }
+    }
+    if ($failed) { Show-Toast "Moved $moved, $failed not moved (see the details)." } else { Show-Toast "$($G.Ok) Moved $moved file$(if ($moved -ne 1) { 's' }) to $($script:AudioCheckFolderName)\" }
+}
+
+function Copy-Names {
+    $names = @(Get-InTab $S.Tab | ForEach-Object { $_.File.Name })
+    if (-not $names.Count) { Show-Toast 'Nothing to copy in this group.'; return }
+    try { Set-Clipboard -Value ($names -join [Environment]::NewLine); Show-Toast "$($G.Ok) Copied $($names.Count) file name$(if ($names.Count -ne 1) { 's' })" }
+    catch { Show-Toast "Copy failed: $($_.Exception.Message)" }
+}
+
+# ---- keys ---------------------------------------------------------------------------------------
+# Shortcuts use the physical key, so they also work on the Greek keyboard layout.
+function Test-Quit([ConsoleKeyInfo]$Key) {
+    (Test-TuiQuitKey $Key) -or ($Key.Key -eq [ConsoleKey]::Q -and -not ($Key.Modifiers -band ([ConsoleModifiers]::Control -bor [ConsoleModifiers]::Alt)))
+}
+
+function Invoke-ListKey([ConsoleKeyInfo]$Key) {
+    if ($S.Confirm) {
+        if ($Key.Key -eq 'Enter') { $S.Confirm = $false; Invoke-MoveNoAudio; return $true }
+        if ($Key.Key -eq 'Escape') { $S.Confirm = $false; Show-Toast 'Nothing was moved.'; return $true }
+        if ([bool](Test-TuiQuitKey $Key)) { return $false }
+        return $true
+    }
+    if (Invoke-TuiSelectionKey $Key $S.Sel -NoMarks) { return $true }
+    if ($Key.Key -eq 'Escape') { if ($S.Tab -ne 'All') { Set-Tab 'All' } else { Show-Toast 'Q quits.' }; return $true }
+    if (Test-Quit $Key) { return $false }
+    $shift = [bool]($Key.Modifiers -band [ConsoleModifiers]::Shift)
+    switch ($Key.Key) {
+        { $_ -in 'D1', 'NumPad1' } { Set-Tab 'All' }
+        { $_ -in 'D2', 'NumPad2' } { Set-Tab 'Audio' }
+        { $_ -in 'D3', 'NumPad3' } { Set-Tab 'NoAudio' }
+        { $_ -in 'D4', 'NumPad4' } { Set-Tab 'Error' }
+        'Tab' { Step-Tab $(if ($shift) { -1 } else { 1 }) }
+        'RightArrow' { Step-Tab 1 }
+        'LeftArrow' { Step-Tab -1 }
+        'Enter' { if ($S.Sel.Current) { $S.Current = $S.Sel.Current; $S.FileScroll.Offset = 0; $S.Screen = 'file' } }
+        { $_ -in 'F', 'Oem2', 'Divide' } { $S.Sel.Editing = $true }
+        'C' { Copy-Names }
+        'M' {
+            $pending = Get-Pending
+            if ($pending) { Show-Toast "Still checking $pending file$(if ($pending -ne 1) { 's' })." }
+            elseif (-not (Get-ToMove).Count) { Show-Toast 'No file without audio is left to move.' }
+            else { $S.Confirm = $true }
+        }
+        'R' {
+            if (Get-Pending) { Show-Toast 'Wait until the check finishes.' }
+            else {
+                $again = Get-InTab 'Error'
+                foreach ($e in $again) { $e.Result = $null }
+                Show-Toast $(if ($again.Count) { "Checking $($again.Count) again." } else { 'No errors to check again.' })
+            }
+        }
+    }
+    $true
+}
+
+function Invoke-FileKey([ConsoleKeyInfo]$Key) {
+    if ($Key.Key -eq 'Escape') { $S.Sel.Current = $S.Current; $S.Screen = 'list'; return $true }
+    if (Test-Quit $Key) { return $false }
+    [void](Invoke-TuiScrollKey $Key $S.FileScroll)
+    $true
+}
+
+# Returns $false to leave the program.
+function Invoke-Key([ConsoleKeyInfo]$Key) {
+    if (-not $entries.Count) { if ($Key.Key -eq 'Escape') { Show-Toast 'Q quits.'; return $true }; return -not (Test-Quit $Key) }
+    if ($S.Screen -eq 'list') { return Invoke-ListKey $Key }
+    Invoke-FileKey $Key
+}
+
+# Test hook (-PreviewKeys 'DownArrow,Enter,q'): key names such as Enter, Escape, RightArrow, D3,
+# or a single character such as f or q.
+function ConvertTo-PreviewKey([string]$Name) {
+    if ($Name.Length -eq 1) { return [ConsoleKeyInfo]::new($Name[0], [ConsoleKey][int][char]::ToUpperInvariant($Name[0]), $false, $false, $false) }
+    $char = switch ($Name) { 'Enter' { "`r" } 'Escape' { [char]27 } 'Spacebar' { ' ' } 'Backspace' { [char]8 } 'Tab' { "`t" } default { [char]0 } }
+    [ConsoleKeyInfo]::new([char]$char, [ConsoleKey]$Name, $false, $false, $false)
+}
+
+# ---- preview hook: one frame to stdout ----------------------------------------------------------
+if ($PreviewScreen) {
+    if ($PreviewScreen -ne 'loading') { foreach ($e in $entries) { $e.Result = Invoke-AudioCheckProbe $Ffprobe $e.Key $ProbeTimeoutSeconds } }
+    if ($entries.Count) {
+        $S.Sel.Index = [Math]::Min($PreviewIndex, $entries.Count - 1)
+        [void](Sync-TuiSelection $S.Sel (Get-ListItems))
+        $S.Current = $S.Sel.Current
+    }
+    if ($PreviewScreen -eq 'file' -and $entries.Count) { $S.Screen = 'file' }
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    foreach ($name in @($PreviewKeys -split ',' | Where-Object { $_ })) {
+        [void](Get-Screen $PreviewWidth $PreviewHeight)  # layout first, as the loop does
+        if (-not (Invoke-Key (ConvertTo-PreviewKey $name))) { [Console]::Out.Write("QUIT after $name`n"); exit 0 }
+    }
+    [Console]::Out.Write(((Get-Screen $PreviewWidth $PreviewHeight) -join "`n") + "`n")
+    exit 0
+}
+
+# ---- interactive session --------------------------------------------------------------------------
+$failure = $null
+try {
+    Start-TuiSession -Title 'Check Audio'
+    Invoke-TuiLoop -Render { param($w, $h) Get-Screen $w $h } -OnPoll {
+        $changed = Update-Probes
+        if ($S.Toast -and [datetime]::Now -ge $S.ToastUntil) { $S.Toast = $null; $changed = $true }
+        $changed
+    } -Animate { (Get-Running).Count -gt 0 } -OnKey { param($key) Invoke-Key $key }
+} catch {
+    $failure = $_
+} finally {
+    Stop-Probes
+    Stop-TuiSession
+}
+if ($failure) {
+    Write-Host "Check Audio stopped: $($failure.Exception.Message)" -ForegroundColor Red
+    Write-Host $failure.ScriptStackTrace -ForegroundColor DarkGray
+    exit 1
 }
