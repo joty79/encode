@@ -2,6 +2,10 @@
 
 All notable changes to this repo are recorded here.
 
+## 2026-11-27
+
+- New `Survey with Avidemux` (Smart Cut Cases `smartcut_cases.py survey`, John: find which of his videos the installed Avidemux refuses for Smart Cut, only in places he picks, checking a few files per family; at the end the refused files are copied as `<case>-NN.<ext>` after a space check and his yes). Folder → Media Tools → Video (after `Collect Smart Cut samples`), folder background → Media Tools, and **drive** (This PC → right-click a drive) → Media Tools, a new HKCU `Drive` binding with `Collect Smart Cut samples` and `Survey with Avidemux`. python.exe is called directly (no `wt.exe`), into `E:\SmartCut samples`, in a console window that waits at the end. Regenerated with `tools\New-MediaToolsMenu.ps1` (0 missing legacy mappings, 0 mismatches). `SmartCutCases\tests\survey_menu_args_test.py`: ALL PASS. Not imported yet: the command needs the SmartCutCases branch `claude/survey-avidemux` merged into its main checkout first.
+
 ## 2026-11-16
 
 - Check Audio re-pinned to ClaudeTui 1.3.1 (review fixes by Fable and Sol, CT-018): `TuiList -Synced` now works with 0 or 1 files, so the workaround is gone; ↑ ↓ are still coalesced, ← → (tabs here) are not. 46 tests pass; 1500 files: key frame about 23 ms at 220×55, scan 7.4 s (previews). Real run from Explorer in Windows Terminal: confirmed working by John ("works like a charm"); this covers the pending Windows Terminal checks above.

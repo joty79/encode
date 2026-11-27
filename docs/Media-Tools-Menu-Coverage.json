@@ -1,12 +1,12 @@
 ﻿{
-  "GeneratedAt": "2026-11-12T05:13:51.1079452Z",
-  "ManifestPath": "D:\\Users\\joty79\\scripts\\encode\\config\\MediaTools-Menu.json",
+  "GeneratedAt": "2026-11-27T01:33:39.7457441Z",
+  "ManifestPath": "D:\\Users\\joty79\\scripts\\encode-survey\\config\\MediaTools-Menu.json",
   "OutputHive": "All",
-  "OutputRegPath": "D:\\Users\\joty79\\scripts\\encode\\Video\\Media-Tools.reg",
-  "RemovalRegPath": "D:\\Users\\joty79\\scripts\\encode\\Video\\Remove-Media-Tools.reg",
-  "TargetRoots": 36,
-  "GeneratedTargetRoots": 36,
-  "CoverageMappings": 166,
+  "OutputRegPath": "D:\\Users\\joty79\\scripts\\encode-survey\\Video\\Media-Tools.reg",
+  "RemovalRegPath": "D:\\Users\\joty79\\scripts\\encode-survey\\Video\\Remove-Media-Tools.reg",
+  "TargetRoots": 37,
+  "GeneratedTargetRoots": 37,
+  "CoverageMappings": 170,
   "MissingLegacyCoverage": [],
   "ExtraCoverage": [
     "extension|.aac|mediainfo",
@@ -163,21 +163,25 @@
     "folder|directory|convertwebpsmart",
     "folder|directory|smartcutscan",
     "folder|directory|smartcutcollect",
+    "folder|directory|smartcutsurvey",
     "folder|directory|audioencode",
     "folder|directory|movenoaudio",
     "folder|directory|addtoencodequeue",
     "folder|directory|addtoaudioqueue",
+    "folder|drive|smartcutcollect",
+    "folder|drive|smartcutsurvey",
     "folderbackground|directory background|movenoaudio",
     "folderbackground|directory background|analyzetstimestamps",
     "folderbackground|directory background|fixtstomp4noreencode",
     "folderbackground|directory background|converttosrt",
     "folderbackground|directory background|smartcutscan",
     "folderbackground|directory background|smartcutcollect",
+    "folderbackground|directory background|smartcutsurvey",
     "folderbackground|directory background|runencodequeue"
   ],
   "LegacyCommandMismatches": [],
   "MaxVisibleChildrenPerLevel": 15,
-  "MaxObservedVisibleChildrenPerLevel": 8,
+  "MaxObservedVisibleChildrenPerLevel": 9,
   "Targets": [
     {
       "Hive": "HKLM",
@@ -741,7 +745,7 @@
       "RootPath": "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\MediaTools",
       "RootIcon": "root",
       "RootChildren": 6,
-      "ActionCount": 12,
+      "ActionCount": 13,
       "Actions": [
         "inspect-folder",
         "convert-vtt-srt-folder",
@@ -751,10 +755,25 @@
         "smart-image-folder",
         "smartcut-scan-folder",
         "smartcut-collect-folder",
+        "smartcut-survey-folder",
         "audio-folder",
         "check-audio-folder-selected",
         "add-video-folder",
         "add-audio-folder"
+      ]
+    },
+    {
+      "Hive": "HKCU",
+      "TargetType": "Folder",
+      "Target": "Drive",
+      "Profile": "drive",
+      "RootPath": "HKEY_CURRENT_USER\\Software\\Classes\\Drive\\shell\\MediaTools",
+      "RootIcon": "root",
+      "RootChildren": 2,
+      "ActionCount": 2,
+      "Actions": [
+        "smartcut-collect-folder",
+        "smartcut-survey-folder"
       ]
     },
     {
@@ -764,8 +783,8 @@
       "Profile": "folder-background",
       "RootPath": "HKEY_CURRENT_USER\\Software\\Classes\\Directory\\Background\\shell\\MediaTools",
       "RootIcon": "root",
-      "RootChildren": 8,
-      "ActionCount": 8,
+      "RootChildren": 9,
+      "ActionCount": 9,
       "Actions": [
         "check-audio-folder-background",
         "analyze-ts-folder-background",
@@ -773,6 +792,7 @@
         "convert-vtt-srt-background",
         "smartcut-scan-folder",
         "smartcut-collect-folder",
+        "smartcut-survey-folder",
         "run-video-queue",
         "run-audio-queue"
       ]
