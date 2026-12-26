@@ -161,7 +161,37 @@ try {
         }
         Assert-Video (@(Get-ChildItem -LiteralPath (Join-Path $retry 'encoded') -Force -Filter '.encode-*').Count -eq 0) 'Stage leaked'
     }
-    Write-Host 'PASS: mixed rates, x264, preflight, damaged packets, NVDEC and resize fallback, late collision and failed validation.'
+    # A successful FFmpeg exit must not publish a truncated or silent QTGMC result.
+    $src = Join-Path $retry 'guard.mpg'
+    [IO.File]::WriteAllText($src, 'test')
+    $target = Join-Path $retry 'encoded\guard.mp4'
+    $plan.File = Get-Item -LiteralPath $src
+    $plan.Nvdec = $false
+    $plan.Avs = Join-Path $retry 'test.avs'
+    $plan.HasAudio = $true
+    function ffprobe {
+        $script:LASTEXITCODE = 0
+        if ($args[-1] -eq $plan.Avs) {
+            return '{"streams":[{"nb_frames":"75","duration":"3.000000"}]}'
+        }
+        $frames = if ($scenario -eq 'lost-frame') { 74 } else { 75 }
+        $streams = @(@{codec_type='video'; codec_name='h264'; width=320; height=240; nb_frames=$frames})
+        if ($scenario -ne 'no-audio') { $streams += @{codec_type='audio'; duration='3.000000'} }
+        @{ streams=$streams; format=@{bit_rate='1000'} } | ConvertTo-Json -Depth 4 -Compress
+    }
+    foreach ($scenario in 'no-overlap','lost-frame','no-audio','success') {
+        $script:calls = 0
+        $plan.AudioOffset = if ($scenario -eq 'no-overlap') { 3.0 } else { -0.125 }
+        [IO.File]::WriteAllText($plan.Avs, 'test')
+        [IO.File]::WriteAllText("$($plan.Avs).ffindex", 'index')
+        $published = @(Invoke-VideoRender $plan)
+        Assert-Video ($script:calls -eq [int]($scenario -ne 'no-overlap')) "Wrong render count for $scenario"
+        Assert-Video (($published.Count -eq 1) -eq ($scenario -eq 'success')) "Wrong QTGMC status for $scenario"
+        Assert-Video ([IO.File]::Exists($target) -eq ($scenario -eq 'success')) "Wrong QTGMC publication for $scenario"
+        Assert-Video (-not [IO.File]::Exists($plan.Avs) -and -not [IO.File]::Exists("$($plan.Avs).ffindex")) 'QTGMC temp file leaked'
+        Assert-Video (@(Get-ChildItem -LiteralPath (Join-Path $retry 'encoded') -Force -Filter '.encode-*').Count -eq 0) 'Stage leaked'
+    }
+    Write-Host 'PASS: mixed rates, x264, preflight, damaged packets, NVDEC and resize fallback, late collision and QTGMC validation.'
 } finally {
     $expectedParent = [IO.Path]::GetFullPath($base).TrimEnd('\')
     if ($dir.Parent.FullName.TrimEnd('\') -eq $expectedParent -and $dir.Name -match '^video-batch-[0-9a-f]{32}$') {

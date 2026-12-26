@@ -74,6 +74,21 @@ function Invoke-VideoRender {
     $label = if ($Parallel) { $file.Name } else { '' }
     try {
         $dir = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+        if ($avs) {
+            # Use the actual QTGMC timeline. The container duration may describe a
+            # longer audio track. AviSynth reports the frame count without a decode pass.
+            $raw = & ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames,duration -of json $avs
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot probe the QTGMC timeline.' }
+            $timeline = (($raw -join '') | ConvertFrom-Json -ErrorAction Stop).streams[0]
+            $expectedFrames = [long]$timeline.nb_frames
+            $videoEnd = [string]$timeline.duration
+            if ($expectedFrames -lt 1 -or $videoEnd -notmatch '^\d+(\.\d+)?$' -or [double]$videoEnd -le 0) {
+                throw 'Invalid QTGMC timeline.'
+            }
+            if ($Plan.HasAudio -and $null -ne $Plan.AudioOffset -and $Plan.AudioOffset -ge [double]$videoEnd) {
+                throw 'Audio starts at or after the last video frame ends.'
+            }
+        }
         $gpu = $Plan.Nvdec
         do {
             $stage = [IO.Path]::Combine($dir.FullName, ".encode-$([guid]::NewGuid().ToString('N')).mp4")
@@ -100,7 +115,18 @@ function Invoke-VideoRender {
                 $ffArgs += $Plan.EncoderArgs
             }
             $ffArgs += @('-c:a', 'aac', '-b:a', '160k')
-            if ($avs) { $ffArgs += '-shortest' }
+            if ($avs -and $Plan.HasAudio) {
+                # AviSynth starts video at zero. Restore the original signed A/V offset
+                # once, independently of how the source demuxer normalized its timestamps.
+                # Pad or trim only the audio so the video determines the end.
+                $filter = "apad,atrim=end=$videoEnd"
+                if ($null -ne $Plan.AudioOffset) {
+                    $offset = $Plan.AudioOffset.ToString('0.######', [Globalization.CultureInfo]::InvariantCulture)
+                    $filter = "asetpts=PTS-STARTPTS+($offset)/TB,$filter"
+                }
+                $ffArgs += @('-af', $filter)
+            }
+            if ($avs) { $ffArgs += @('-fps_mode:v', 'passthrough') }
             $ffArgs += $stage
             $ffmpegExitCode = Invoke-FFmpegWithProgress -FFmpegArgs $ffArgs -TotalSec $Plan.Duration -Label $label
             if ($ffmpegExitCode -eq 0) { break }
@@ -112,13 +138,21 @@ function Invoke-VideoRender {
 
         $result = Get-Item -LiteralPath $stage -ErrorAction Stop
         if ($result.Length -le 0) { throw 'Empty output file.' }
-        $json = & ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height:format=bit_rate -of json $stage
+        # The mappings above put video first. Check both streams in the same probe.
+        $json = & ffprobe -v error -show_entries stream=codec_type,codec_name,width,height,nb_frames,duration:format=bit_rate -of json $stage
         $outputProbeExitCode = $LASTEXITCODE
         if ($outputProbeExitCode -ne 0) { throw "Output probe failed with exit code $outputProbeExitCode." }
         $probe = ($json -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
         $stream = $probe.streams[0]
         if ($stream.codec_name -ne 'h264' -or [int]$stream.width -le 0 -or [int]$stream.height -le 0) {
             throw 'Invalid video stream in encoded output.'
+        }
+        if ($avs -and [long]$stream.nb_frames -ne $expectedFrames) {
+            throw "QTGMC produced $expectedFrames frames but the MP4 contains $($stream.nb_frames)."
+        }
+        if ($avs -and $Plan.HasAudio) {
+            $sound = $probe.streams | Where-Object codec_type -eq audio | Select-Object -First 1
+            if (-not $sound -or [double]$sound.duration -le 0) { throw 'Missing or empty output audio.' }
         }
         $current = Get-Item -LiteralPath $file.FullName -ErrorAction Stop
         if ($current.Length -ne $file.Length -or $current.LastWriteTimeUtc -ne $file.LastWriteTimeUtc) {
@@ -134,6 +168,6 @@ function Invoke-VideoRender {
         Write-Host "Error encoding $($file.Name). $($_.Exception.Message)" -ForegroundColor Red
     } finally {
         if ($stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
-        if ($avs) { Remove-Item -LiteralPath $avs -Force -ErrorAction SilentlyContinue }
+        if ($avs) { Remove-Item -LiteralPath $avs, "$avs.ffindex" -Force -ErrorAction SilentlyContinue }
     }
 }

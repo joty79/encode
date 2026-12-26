@@ -176,13 +176,14 @@ function New-QTGMCAvs {
     $avs = Join-Path $env:TEMP ("qtgmc_" + [guid]::NewGuid() + ".avs")
     $assume = if ($Field -eq "BFF") { "AssumeBFF()" } else { "AssumeTFF()" }
 
-    # Προσθήκη Prefetch για τον Ryzen 9700X
+    # Keep one private FFMS2 index for the AVS probe and render. MPEG-PS keyframe
+    # seeks can return a neighbouring frame. Bound look-ahead to limit rewinds.
     @"
-FFVideoSource("$InputPath")
+FFVideoSource("$InputPath", cachefile="$avs.ffindex", seekmode=0)
 $assume
 QTGMC(Preset="Slow", TR2=2, FPSDivisor=2)
-Prefetch(14) 
-"@ | Set-Content -Encoding ASCII $avs
+Prefetch(14, 10)
+"@ | Set-Content -LiteralPath $avs -Encoding utf8NoBOM -ErrorAction Stop
 
     return $avs
 }
@@ -195,26 +196,31 @@ function Get-AudioSyncAnalysis {
     $aStream = $jsonObj.streams | Where-Object { $_.codec_type -eq 'audio' } | Select-Object -First 1
 
     if (-not $aStream) {
-        return @{ Text = "No Audio Stream"; IsRisky = $false }
+        return @{ Text = "No Audio Stream"; IsRisky = $false; HasAudio = $false; Offset = $null }
     }
 
     # 2. Extract Data
     $codec  = ([string]$aStream.codec_name).ToUpperInvariant()
     $hz     = $aStream.sample_rate
     
-    $vStart = if ($vStream.start_time) { [double]$vStream.start_time } else { 0.0 }
+    $vStart = $vStream.start_time
     $vDur   = if ($vStream.duration) { [double]$vStream.duration } else { [double]$jsonObj.format.duration }
     
-    $aStart = if ($aStream.start_time) { [double]$aStream.start_time } else { 0.0 }
+    $aStart = $aStream.start_time
     $aDur   = if ($aStream.duration) { [double]$aStream.duration } else { $vDur }
 
     # 3. Calculate Differences (Sync Logic)
-    $startDiff = $aStart - $vStart
+    $startDiff = if ($aStart -match '^-?\d+(\.\d+)?$' -and $vStart -match '^-?\d+(\.\d+)?$') {
+        [double]$aStart - [double]$vStart
+    }
     $durDiff   = $aDur - $vDur
 
     # 4. Format Output
     # Start Time Check (> 60ms is risky)
-    if ([math]::Abs($startDiff) -gt 0.06) { 
+    if ($null -eq $startDiff) {
+        $startStr = "Start: unknown"
+        $risk = $true
+    } elseif ([math]::Abs($startDiff) -gt 0.06) {
         $startStr = "⚠️ Offset: $($startDiff.ToString('N3'))s"
         $risk = $true
     } else {
@@ -234,6 +240,8 @@ function Get-AudioSyncAnalysis {
     return @{
         Text    = "Audio: $codec | $hz Hz | $startStr | $durStr"
         IsRisky = $risk
+        HasAudio = $true
+        Offset = $startDiff
     }
 }
 # ==========================================
@@ -891,6 +899,8 @@ function New-VideoPlan {
         Filters = $vfArgs
         EncoderArgs = $videoEncoderArgs
         Avs = $avs
+        HasAudio = $aCheck.HasAudio
+        AudioOffset = $aCheck.Offset
         CudaScale = $cudaScale
         Nvdec = $compatible -and $Decode -eq 'NVDEC' -and (-not $vfArgs.Count -or $cudaScale)
         Parallel = $compatible -and -not $vfArgs.Count -and $Jobs -eq 2 -and $PSVersionTable.PSVersion.Major -ge 7

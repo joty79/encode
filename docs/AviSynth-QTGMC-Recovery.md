@@ -6,24 +6,25 @@ This document captures the known-good Windows 10 environment used by the legacy 
 
 The existing encoding workflow was working for its intended use. Recovery must preserve that behavior before any modernization or refactoring.
 
-## Existing Encode Behavior
+## Current Encode Behavior
 
 `Video\video_encode.ps1` uses this path only for `.mpg`, `.mpeg`, and `.vob` inputs detected as interlaced:
 
 1. FFmpeg `idet` examines the first 300 video frames.
 2. The script selects TFF or BFF from the detection result.
-3. A temporary `.avs` file is generated with:
+3. A temporary UTF-8 `.avs` file without a BOM selects linear FFMS2 decoding and limits prefetch depth to reduce out-of-order requests. The index is shared by the probe and render, then removed with the script.
 
    ```text
-   FFVideoSource("<input>")
+   FFVideoSource("<input>", cachefile="<temporary script>.ffindex", seekmode=0)
    AssumeTFF() or AssumeBFF()
    QTGMC(Preset="Slow", TR2=2, FPSDivisor=2)
-   Prefetch(14)
+   Prefetch(14, 10)
    ```
 
-4. FFmpeg reads the `.avs` source and performs the existing NVENC encode.
+4. FFprobe reads the filtered frame count and duration from AviSynth. FFmpeg encodes video with NVENC or x264, maps the source audio if present and restores the signed audio offset when both start times are known. Silence fills any shortfall. Audio beyond the video end is trimmed.
+5. Publication requires a matching MP4 frame count and a nonempty audio track if the source had audio. This compares the output to the AviSynth timeline. It cannot detect frames already missing from the source decoder.
 
-Do not change this behavior during environment recovery. First produce a known-good output that can serve as the modernization baseline.
+Run `pwsh -NoProfile -File tests/Test-QTGMCTiming.ps1 -Encoder nvenc` and repeat with `-Encoder x264` to check frame positions and audible timing on synthetic inputs. The recovery records below describe the original 2026-08-25 recipe.
 
 ## Recovered Windows 10 Installation
 
