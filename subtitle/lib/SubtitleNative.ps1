@@ -82,3 +82,61 @@ function Get-SubtitleNativeFailureText {
         -not [string]::IsNullOrWhiteSpace($_)
     }) -join [Environment]::NewLine).Trim()
 }
+
+function Convert-SubtitleFile {
+    param([string]$FilePath, [string]$SeconvPath)
+    $ErrorActionPreference = 'Stop'
+
+    $resolvedPath = (Resolve-Path -LiteralPath $FilePath).Path
+    if ([string]::Equals([IO.Path]::GetExtension($resolvedPath), '.srt', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The source is already an SRT file.'
+    }
+
+    $outputPath = [IO.Path]::ChangeExtension($resolvedPath, '.srt')
+    if (Test-Path -LiteralPath $outputPath) {
+        throw "Output already exists; nothing was overwritten: $outputPath"
+    }
+
+    $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("encode-subtitle-{0}" -f [guid]::NewGuid())
+    [void][IO.Directory]::CreateDirectory($tempRoot)
+    try {
+        $tempOutput = Join-Path $tempRoot ([IO.Path]::GetFileName($outputPath))
+
+        $convertResult = Invoke-SubtitleNative -Exe $SeconvPath -Arguments @(
+            $resolvedPath, 'subrip', "--output-folder:$tempRoot",
+            "--output-filename:$([IO.Path]::GetFileName($tempOutput))", '--quiet'
+        )
+        if ($convertResult.ExitCode -ne 0) {
+            throw "SeConv conversion failed for '$resolvedPath' with exit code $($convertResult.ExitCode). $(Get-SubtitleNativeFailureText $convertResult)"
+        }
+        if (-not (Test-Path -LiteralPath $tempOutput -PathType Leaf) -or
+            (Get-Item -LiteralPath $tempOutput).Length -le 0) {
+            throw "SeConv returned success without creating a non-empty SRT file for '$resolvedPath'."
+        }
+
+        $validation = Invoke-SubtitleNative -Exe $SeconvPath -Arguments @('info', $tempOutput, '--json')
+        if ($validation.ExitCode -ne 0) {
+            throw "SRT validation failed for '$resolvedPath'. $(Get-SubtitleNativeFailureText $validation)"
+        }
+
+        [IO.File]::Move($tempOutput, $outputPath)
+        Write-Host "Converted subtitle: $outputPath" -ForegroundColor Green
+    }
+    finally {
+        if ($tempRoot -and (Test-Path -LiteralPath $tempRoot -PathType Container)) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Invoke-SubtitleConversion {
+    param([string]$FilePath, [string]$SeconvPath)
+    try {
+        Convert-SubtitleFile -FilePath $FilePath -SeconvPath $SeconvPath
+        return $true
+    }
+    catch {
+        Write-Warning "$FilePath - $($_.Exception.Message)"
+        return $false
+    }
+}

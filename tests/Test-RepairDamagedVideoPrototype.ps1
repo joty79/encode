@@ -105,6 +105,10 @@ try {
     Assert-Condition ($dryRun.Combined -match 'Dry run complete. No files were written') 'DryRun must explicitly report no writes.'
 
     $output = Join-Path $tempRoot 'fixed.mp4'
+    $misuse = Invoke-Prototype -InputPath $damaged -ExtraArguments @('-StageForRouter', '-OutputPath', $output, '-MaxRemovedSeconds', '30')
+    Assert-Condition ($misuse.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $output)) 'Staging must never write a user-selected output or skip standalone verification.'
+    $tooShort = Invoke-Prototype -InputPath $damaged -ExtraArguments @('-OutputPath', $output, '-MaxRemovedSeconds', '0.1')
+    Assert-Condition ($tooShort.ExitCode -ne 0 -and $tooShort.Combined -match 'RemovalSeconds=' -and -not (Test-Path -LiteralPath $output)) 'A repair above the limit must stop before rendering.'
     $repair = Invoke-Prototype -InputPath $damaged -ExtraArguments @(
         '-OutputPath', $output, '-StartPadding', '0.05', '-MergeGap', '0.1',
         '-Encoder', 'libx264', '-Preset', 'ultrafast', '-Cq', '23'

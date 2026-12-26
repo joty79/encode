@@ -24,6 +24,10 @@
 .PARAMETER JsonPath
     Write the model of every file as JSON to this new file (never overwrites). Non-interactive.
 
+.PARAMETER Jobs
+    Number of ffprobe readers, 1 to 12. Default 0 chooses up to 8 on SSD, 2 on HDD
+    or 4 on other drives, limited by available CPU threads. Use 1 for serial reads.
+
 .PARAMETER Glyphs
     Nerd (Windows Terminal default), Unicode or Ascii.
 
@@ -35,6 +39,7 @@ param(
     [Parameter(Position = 0, ValueFromRemainingArguments)][string[]]$Paths,
     [switch]$NonInteractive,
     [string]$JsonPath,
+    [ValidateRange(0, 12)][int]$Jobs = 0,
     [ValidateSet('Auto', 'Nerd', 'Unicode', 'Ascii')][string]$Glyphs = 'Auto',
     [ValidateSet('file', 'list', 'loading')][string]$PreviewScreen,
     [int]$PreviewWidth = 120,
@@ -45,6 +50,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\MediaInfo.ps1')
+. (Join-Path $PSScriptRoot 'lib\MediaScan.ps1')
 
 $ffprobeCommand = Get-Command ffprobe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $Ffprobe = if ($ffprobeCommand) { $ffprobeCommand.Source } else { $null }
@@ -59,9 +65,9 @@ if (-not $interactive -and -not $PreviewScreen) {
     if (-not $Paths.Count) { Write-Warning 'No file or folder was given.'; $failed++ }
     if (-not $Ffprobe -and $targets.Files.Count) { Write-Warning 'ffprobe was not found on PATH.'; exit 1 }
     $infos = [Collections.Generic.List[object]]::new()
-    foreach ($file in $targets.Files) {
-        $info = Get-MediaInfo $Ffprobe $file
-        $infos.Add($info)
+    Read-MediaInfoBatch $Ffprobe $targets.Files $Jobs | ForEach-Object {
+        $info = $_
+        if ($JsonPath) { $infos.Add($info) }
         if (-not $info.Ok) { $failed++; Write-Warning "$($info.Path): $($info.Error)" }
         else { Write-Output (Format-MediaInfoText $info); Write-Output '' }
     }
@@ -83,22 +89,21 @@ Import-Module (Join-Path $PSScriptRoot 'lib\ClaudeTui.psm1') -Force
 Initialize-TuiGlyphs -Mode $Glyphs
 $G = $TuiGlyph
 $Dash = if ((Get-TuiGlyphMode) -eq 'Ascii') { '-' } else { '—' }
-$MaxJobs = 3
-$ProbeTimeoutSeconds = 60
 
 # Folder given: list names relative to it; otherwise just file names.
 $rootFolder = if ($Paths.Count -eq 1 -and [IO.Directory]::Exists($Paths[0])) { [IO.Path]::GetFullPath($Paths[0]).TrimEnd('\') } else { $null }
-$entries = @(foreach ($file in $targets.Files) {
+# Index keys preserve distinct input occurrences, including repeated paths.
+$entries = @(for ($n = 0; $n -lt $targets.Files.Count; $n++) {
+        $file = $targets.Files[$n]
         $label = if ($rootFolder -and $file.FullName.StartsWith($rootFolder + '\', [StringComparison]::OrdinalIgnoreCase)) { $file.FullName.Substring($rootFolder.Length + 1) } else { $file.Name }
-        @{ Key = $file.FullName; File = $file; Label = $label; Info = $null; Job = $null; Lines = $null; Started = $null }
+        @{ Key = [string]$n; File = $file; Search = $label; Info = $null; Cells = $null }
     })
-$byKey = @{}
-foreach ($e in $entries) { $byKey[$e.Key] = $e }
 
 $S = @{
     Screen = $(if ($entries.Count -eq 1 -and -not $rootFolder) { 'file' } else { 'list' })
     HasList = -not ($entries.Count -eq 1 -and -not $rootFolder)
     Current = $(if ($entries.Count) { $entries[0].Key } else { $null })
+    Reading = $entries.Count; Failed = 0; Scanner = $null; Rendered = $false
     Sel = (New-TuiSelection); ListScroll = (New-TuiScroll); FileScroll = (New-TuiScroll)
     Toast = $null; ToastUntil = [datetime]::MinValue
     Title = $(if ($rootFolder) { Split-Path $rootFolder -Leaf } elseif ($entries.Count -gt 1) { "$($entries.Count) files" } else { '' })
@@ -106,45 +111,36 @@ $S = @{
 if (-not $S.Title -and $rootFolder) { $S.Title = $rootFolder }
 
 function Show-Toast([string]$Text) { $S.Toast = $Text; $S.ToastUntil = [datetime]::Now.AddSeconds(4) }
-function Get-Entry([string]$Key) { if ($Key -and $byKey.ContainsKey($Key)) { $byKey[$Key] } else { $null } }
-function Get-Running { , @($entries | Where-Object { $null -ne $_.Job }) }  # always an array, also when empty
+function Get-Entry([string]$Key) { if ($Key) { $entries[[int]$Key] } }
 
 # ---- background reading: a few ffprobe processes, the file in view first -----------------
-function Complete-Entry($Entry, [int]$ExitCode, [string]$Stdout, [string]$Stderr) {
-    $Entry.Info = ConvertTo-MediaInfo $Entry.File $ExitCode $Stdout $Stderr
-    $Entry.Job = $null; $Entry.Lines = $null
+function Complete-Entry($Entry, $Info) {
+    $Entry.Info = $Info
+    $Entry.Cells = $null
+    $S.Reading--
+    if (-not $Info.Ok) { $S.Failed++ }
 }
 
 function Update-Probes {
-    $changed = $false
-    foreach ($e in (Get-Running)) {
-        foreach ($l in (Receive-TuiProcessLines $e.Job)) { $e.Lines.Add($l) }
-        if ($e.Job.Done) { Complete-Entry $e $e.Job.ExitCode ($e.Lines -join "`n") $e.Job.StdErr.Trim(); $changed = $true }
-        elseif (([datetime]::Now - $e.Started).TotalSeconds -gt $ProbeTimeoutSeconds) {
-            Stop-TuiProcess $e.Job -GraceMilliseconds 0
-            Complete-Entry $e -1 '' "ffprobe did not finish within $ProbeTimeoutSeconds seconds."
-            $changed = $true
-        }
-    }
-    $free = $MaxJobs - (Get-Running).Count
-    if ($free -le 0) { return $changed }
+    if (-not $S.Reading -or -not $S.Rendered) { return $false }
     $focus = if ($S.Screen -eq 'file') { $S.Current } else { $S.Sel.Current }
-    $queue = [Collections.Generic.List[object]]::new()
-    $first = Get-Entry $focus
-    if ($first -and $null -eq $first.Info -and $null -eq $first.Job) { $queue.Add($first) }
-    foreach ($e in $entries) { if ($queue.Count -ge $free) { break }; if ($null -eq $e.Info -and $null -eq $e.Job -and $e -ne $first) { $queue.Add($e) } }
-    foreach ($e in ($queue | Select-Object -First $free)) {
-        if (-not $Ffprobe) { Complete-Entry $e -1 '' 'ffprobe was not found on PATH.'; $changed = $true; continue }
-        try {
-            $e.Lines = [Collections.Generic.List[string]]::new()
-            $e.Started = [datetime]::Now
-            $e.Job = Start-TuiProcess $Ffprobe (Get-MediaInfoProbeArguments $e.File.FullName)
-        } catch { Complete-Entry $e -1 '' $_.Exception.Message; $changed = $true }
+    if (-not $S.Scanner) {
+        $S.Scanner = Start-MediaInfoScan $Ffprobe $targets.Files $Jobs -Focus ([int]$focus)
+    } else {
+        $S.Scanner.Queue.Focus = if ($focus) { [int]$focus } else { -1 }
     }
+    $changed = $false
+    foreach ($done in (Receive-MediaInfoResults $S.Scanner)) {
+        Complete-Entry $entries[$done.Index] $done.Info
+        $changed = $true
+    }
+    if (-not $S.Reading) { Stop-Probes }
     $changed
 }
 
-function Stop-Probes { foreach ($e in (Get-Running)) { Stop-TuiProcess $e.Job -GraceMilliseconds 0 } }
+function Stop-Probes {
+    if ($S.Scanner) { Stop-MediaInfoScan $S.Scanner; $S.Scanner = $null }
+}
 
 # ---- text pieces ----------------------------------------------------------------------------
 function Safe([string]$Text) { ConvertTo-TuiSafeText $Text -SingleLine }
@@ -275,27 +271,25 @@ $ListColumns = @(
     @{ Title = 'Size'; Width = 8; Align = 'Right'; HideBelow = 56 }
 )
 
-function Get-ListItems {
-    $items = foreach ($e in $entries) {
-        $i = $e.Info
-        $name = Safe $e.Label
-        if ($null -eq $i) {
-            $wait = TuiPaint Dim $G.Ellipsis
-            $cells = @((TuiPaint Text $name), $wait, $wait, $wait, (TuiPaint Muted (Format-MediaSize $e.File.Length)))
-        } elseif (-not $i.Ok) {
-            $cells = @((TuiPaint Red $name), (TuiPaint Dim $Dash), (TuiPaint Red "$($G.Bad) unreadable"), '', (TuiPaint Muted (Format-MediaSize $e.File.Length)))
-        } else {
-            $v = $i.Video | Select-Object -First 1
-            $video = if ($v) { TuiPaint Text "$($v.Codec) $(Get-MediaResolutionLabel $v)".Trim() } else { TuiPaint Dim $Dash }
-            $a = $i.Audio | Select-Object -First 1
-            $audio = if ($a) { TuiPaint Text "$($a.Codec) $($a.Channels)".Trim() } else { TuiPaint Dim $Dash }
-            if ($i.Audio.Count -gt 1) { $audio += TuiPaint Dim " +$($i.Audio.Count - 1)" }
-            $dur = Format-MediaDuration $i.Duration
-            $cells = @((TuiPaint Text $name), (TuiPaint Muted $(if ($dur) { $dur } else { $Dash })), $video, $audio, (TuiPaint Muted (Format-MediaSize $i.SizeBytes)))
-        }
-        @{ Key = $e.Key; Search = $e.Label; Cells = $cells }
+function Get-RowCells($e) {
+    $i = $e.Info
+    $name = Safe $e.Search
+    $size = if ($e.File.Exists) { Format-MediaSize $e.File.Length } else { $Dash }
+    if ($null -eq $i) {
+        $wait = TuiPaint Dim $G.Ellipsis
+        $cells = @((TuiPaint Text $name), $wait, $wait, $wait, (TuiPaint Muted $size))
+    } elseif (-not $i.Ok) {
+        $cells = @((TuiPaint Red $name), (TuiPaint Dim $Dash), (TuiPaint Red "$($G.Bad) unreadable"), '', (TuiPaint Muted $size))
+    } else {
+        $v = if ($i.Video.Count) { $i.Video[0] }
+        $video = if ($v) { TuiPaint Text "$($v.Codec) $(Get-MediaResolutionLabel $v)".Trim() } else { TuiPaint Dim $Dash }
+        $a = if ($i.Audio.Count) { $i.Audio[0] }
+        $audio = if ($a) { TuiPaint Text "$($a.Codec) $($a.Channels)".Trim() } else { TuiPaint Dim $Dash }
+        if ($i.Audio.Count -gt 1) { $audio += TuiPaint Dim " +$($i.Audio.Count - 1)" }
+        $dur = Format-MediaDuration $i.Duration
+        $cells = @((TuiPaint Text $name), (TuiPaint Muted $(if ($dur) { $dur } else { $Dash })), $video, $audio, (TuiPaint Muted $size))
     }
-    , @($items)
+    , $cells
 }
 
 function Get-CompactRows($Entry, [int]$Inner) {
@@ -318,14 +312,21 @@ function Get-CompactRows($Entry, [int]$Inner) {
 
 function Get-ListBody([int]$Width, [int]$Height) {
     $out = [Collections.Generic.List[string]]::new()
-    $items = Get-ListItems
-    [void](Sync-TuiSelection $S.Sel $items)
+    $visible = Sync-TuiSelection $S.Sel $entries
     $listLines = Get-TuiListHeight $S.Sel
     $layout = Get-TuiDetailLayout $Width $Height $listLines 0 -ListShare 0.62
     $current = Get-Entry $S.Sel.Current
     $details = Get-CompactRows $current ($layout.DetailWidth - 4)
     $layout = Get-TuiDetailLayout $Width $Height $listLines $details.Count -ListShare 0.62
-    $list = TuiList $ListColumns $items $S.Sel ($layout.ListWidth - 4) -MaxRows ($layout.ListHeight - 2) -NoMarks -Empty 'No media files'
+    # Any visible row is at most one viewport from the cursor. Only its probe
+    # completion invalidates a cached row. TuiList handles clipping on resize.
+    $from = [Math]::Max(0, $S.Sel.Index - $layout.ListHeight)
+    $to = [Math]::Min($visible.Count - 1, $S.Sel.Index + $layout.ListHeight)
+    for ($i = $from; $i -le $to; $i++) {
+        $item = $visible[$i]
+        if ($null -eq $item.Cells) { $item.Cells = Get-RowCells $item }
+    }
+    $list = TuiList $ListColumns $visible $S.Sel ($layout.ListWidth - 4) -MaxRows ($layout.ListHeight - 2) -NoMarks -Empty 'No media files' -Synced
     $listCard = TuiCard 'Files' $G.List 'Violet' $list $layout.ListWidth -Footer (Get-TuiListStatus $S.Sel) -Height $layout.ListHeight
     $title = if ($current) { Safe $current.File.Name } else { 'Details' }
     $accent = if ($current -and $current.Info -and -not $current.Info.Ok) { 'Red' } else { 'Blue' }
@@ -366,14 +367,15 @@ function Get-Chips {
 }
 
 function Get-Screen([int]$Width, [int]$Height) {
+    $S.Rendered = $true
     $identity = if (-not $entries.Count) { TuiPaint Muted 'no input' }
     elseif ($S.Screen -eq 'file') {
         $e = Get-Entry $S.Current
         $pos = if ($S.HasList -and $S.Sel.Count) { TuiPaint Dim "  $($G.Sep)  $([Array]::IndexOf($S.Sel.Keys, $S.Current) + 1) of $($S.Sel.Count)" } else { '' }
         "$(TuiBold Text (Safe $e.File.Name))$pos"
     } else {
-        $reading = @($entries | Where-Object { $null -eq $_.Info }).Count
-        $failed = @($entries | Where-Object { $_.Info -and -not $_.Info.Ok }).Count
+        $reading = $S.Reading
+        $failed = $S.Failed
         $text = "$(TuiBold Text (Safe $S.Title))$(TuiPaint Dim "  $($G.Sep)  $($entries.Count) file$(if ($entries.Count -ne 1) { 's' })")"
         if ($reading) { $text += TuiPaint Violet "  $($G.Sep)  $(TuiSpinner) reading $reading" }
         if ($failed) { $text += TuiPaint Red "  $($G.Sep)  $failed unreadable" }
@@ -455,14 +457,12 @@ function ConvertTo-PreviewKey([string]$Name) {
 # ---- preview hook: one frame to stdout --------------------------------------------------------
 if ($PreviewScreen) {
     if ($PreviewScreen -ne 'loading') {
-        foreach ($e in $entries) {
-            if (-not $Ffprobe) { Complete-Entry $e -1 '' 'ffprobe was not found on PATH.'; continue }
-            $e.Info = Get-MediaInfo $Ffprobe $e.File
-        }
+        $index = 0
+        Read-MediaInfoBatch $Ffprobe $targets.Files $Jobs | ForEach-Object { Complete-Entry $entries[$index] $_; $index++ }
     }
     if ($entries.Count) {
         $S.Sel.Index = [Math]::Min($PreviewIndex, $entries.Count - 1)
-        [void](Sync-TuiSelection $S.Sel (Get-ListItems))
+        [void](Sync-TuiSelection $S.Sel $entries)
         $S.Current = $S.Sel.Current
     }
     if ($PreviewScreen -eq 'file') { $S.Screen = 'file' } elseif ($PreviewScreen -eq 'list' -and $S.HasList) { $S.Screen = 'list' }
@@ -483,12 +483,11 @@ try {
         $changed = Update-Probes
         if ($S.Toast -and [datetime]::Now -ge $S.ToastUntil) { $S.Toast = $null; $changed = $true }
         $changed
-    } -Animate { (Get-Running).Count -gt 0 } -OnKey { param($key) Invoke-Key $key }
+    } -Animate { $S.Reading -gt 0 } -TickMilliseconds 150 -PollFrameMilliseconds 150 -OnKey { param($key) Invoke-Key $key }
 } catch {
     $failure = $_
 } finally {
-    Stop-Probes
-    Stop-TuiSession
+    try { Stop-Probes } finally { Stop-TuiSession }
 }
 if ($failure) {
     Write-Host "MediaInfo stopped: $($failure.Exception.Message)" -ForegroundColor Red

@@ -160,10 +160,30 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
     Check ($f.Count -eq 20 -and @((Plain $f) -split "`n" | Where-Object { $_.Length -gt 70 }).Count -eq 0) 'narrow window fits'
     $o = @(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory $dir -PreviewScreen scan -Glyphs Unicode -Jobs 2)
     $t = Plain $o
-    Check ($o[0] -match '^SCAN 1 files, 2 at a time' -and $t -match '3 No audio 1' -and $t -match 'all checked') 'background scanner reads every file (worker threads)'
+    Check ($o[0] -match '^SCAN 1 files, 1 at a time' -and $t -match '3 No audio 1' -and $t -match 'all checked') 'worker count is capped at the number of files'
     $t = Plain (Preview 'D3,m,Enter')
     Check ($t -match 'Moved 1 file' -and -not (Test-Path -LiteralPath (Join-Path $dir 'again.mp4')) -and (Test-Path -LiteralPath (Join-Path $dir 'no_audio\again.mp4'))) 'Enter moves after the confirmation'
     $env:PATH = $originalPath
+
+    $o = @(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory $dir -PreviewScreen scan -Glyphs Unicode)
+    Check ($LASTEXITCODE -eq 0 -and $o[0] -match '^SCAN 0 files, 0 at a time') 'empty folder needs no workers'
+    Check ($null -eq (Start-AudioCheckScanner $null 0)) 'zero workers never starts a runspace pool'
+    Check ((Get-AudioCheckParallelCount $dir 1).Drive -eq 'file count') 'a single file skips drive detection'
+    Check ((Get-AudioCheckParallelCount $dir 1 32).Count -eq 1) 'even an explicit high limit cannot start excess workers'
+    Check ((Get-AudioCheckParallelCount $dir 50 1).Count -eq 1) 'explicit serial fallback works on large batches'
+    # Test the drive policy independently of this machine's actual mounts.
+    & {
+        function Get-Partition { [pscustomobject]@{ DiskNumber = 12 } }
+        function Get-PhysicalDisk { [pscustomobject]@{ DeviceId = '12'; MediaType = $mockDrive } }
+        $mockDrive = 'SSD'
+        $limit = [Math]::Max(2, [Math]::Min(12, [Environment]::ProcessorCount))
+        Check ((Get-AudioCheckParallelCount $dir 80).Count -eq $limit) 'SSD policy for larger folders'
+        Check ((Get-AudioCheckParallelCount $dir 5).Count -eq [Math]::Min(5, $limit)) 'small SSD folders start only useful workers'
+        $mockDrive = 'HDD'
+        Check ((Get-AudioCheckParallelCount $dir 80).Count -eq 3) 'HDD policy'
+        $mockDrive = 'Unspecified'
+        Check ((Get-AudioCheckParallelCount $dir 80).Count -eq 4) 'unknown storage policy'
+    }
 
     # ---- real files, when ffmpeg is available ---------------------------------------------------
     $ffmpeg = Get-Command ffmpeg -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1

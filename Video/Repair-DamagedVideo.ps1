@@ -59,6 +59,9 @@
 .PARAMETER KeepTemp
     Keep temporary segment files for inspection.
 
+.PARAMETER MaxRemovedSeconds
+    If supplied, reject plans outside this limit before writing any segments.
+
 .EXAMPLE
     pwsh -File .\Video\Repair-DamagedVideo.ps1 -Path "D:\Users\joty79\Desktop\3.mp4" -DetectOnly
 
@@ -101,7 +104,14 @@ param(
     [string]$Preset = "fast",
 
     [Parameter(Mandatory = $false)]
-    [switch]$KeepTemp
+    [switch]$KeepTemp,
+
+    [ValidateRange(0.1, 120.0)]
+    [double]$MaxRemovedSeconds,
+
+    # Internal handoff only. The router owns verification and publication.
+    [Parameter(DontShow)]
+    [switch]$StageForRouter
 )
 
 Set-StrictMode -Version Latest
@@ -602,6 +612,18 @@ $resolvedPath = (Resolve-Path -LiteralPath $Path).Path
 if (-not (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) {
     throw "Input path is not a file: $resolvedPath"
 }
+if ($StageForRouter) {
+    # This branch can never write a user-selected or standalone MP4. Only
+    # allow our private intermediate and a fixed unpublished sibling.
+    $reportDir = [IO.Path]::GetDirectoryName($resolvedPath)
+    if ($DetectOnly -or $DryRun -or $PSBoundParameters.ContainsKey('OutputPath') -or
+        -not $PSBoundParameters.ContainsKey('MaxRemovedSeconds') -or
+        [IO.Path]::GetFileName($resolvedPath) -ne 'realigned-intermediate.mp4' -or
+        [IO.Path]::GetFileName($reportDir) -notmatch '^repair-report-[0-9a-f]{32}$') {
+        throw 'Staging requires a bounded private repair-router job.'
+    }
+    $OutputPath = Join-Path $reportDir 'candidate.partial'
+}
 if (-not $OutputPath) {
     $inputItem = Get-Item -LiteralPath $resolvedPath
     $OutputPath = Join-Path $inputItem.DirectoryName ("{0}_smart_repaired{1}" -f $inputItem.BaseName, $inputItem.Extension)
@@ -612,7 +634,7 @@ if (-not ($DetectOnly -or $DryRun)) {
     if ([string]::Equals($outputFullPath, $resolvedPath, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'OutputPath must not overwrite the input file.'
     }
-    if (-not [string]::Equals([IO.Path]::GetExtension($outputFullPath), '.mp4', [StringComparison]::OrdinalIgnoreCase)) {
+    if (-not $StageForRouter -and -not [string]::Equals([IO.Path]::GetExtension($outputFullPath), '.mp4', [StringComparison]::OrdinalIgnoreCase)) {
         throw "OutputPath must use the .mp4 extension: $outputFullPath"
     }
     if (Test-Path -LiteralPath $outputFullPath) {
@@ -668,6 +690,7 @@ if ($detection.BadPackets.Count -gt 0) {
 }
 
 if ($detection.Ranges.Count -eq 0) {
+    if ($StageForRouter) { throw 'Realigned repair produced no bounded damage plan.' }
     Write-Host "No damaged H.264 packet ranges detected." -ForegroundColor Green
     $timeline = Get-MediaTimelineReport -Ffprobe $script:Ffprobe -InputPath $resolvedPath
     Write-MediaTimelineReport -Report $timeline
@@ -681,6 +704,14 @@ foreach ($range in $detection.Ranges) {
 }
 $removedSeconds = 0.0
 foreach ($range in $detection.Ranges) { $removedSeconds += $range.End - $range.Start }
+if ($PSBoundParameters.ContainsKey('MaxRemovedSeconds')) {
+    # Compare the same, unrounded plan we render. The display time below
+    # truncates fractional milliseconds and must not be used for approval.
+    Write-Host ('RemovalSeconds=' + $removedSeconds.ToString('R', [Globalization.CultureInfo]::InvariantCulture))
+    if (-not ($removedSeconds -gt 0 -and $removedSeconds -le $MaxRemovedSeconds)) {
+        throw "Planned removal $removedSeconds exceeds the permitted bound. No segments rendered."
+    }
+}
 Write-Host ("Planned removal: {0} | Approximate remaining duration: {1}" -f `
     (Format-RepairTime $removedSeconds), (Format-RepairTime ($metadata.Duration - $removedSeconds))) -ForegroundColor Yellow
 Write-Host 'Damaged ranges are removed from both video and audio; missing source data is not reconstructed.' -ForegroundColor Yellow
@@ -700,7 +731,7 @@ if ($DetectOnly -or $DryRun) {
 
 $tempRoot = Join-Path $env:TEMP ("repair_damaged_video_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tempRoot | Out-Null
-$keepOutput = $false
+$pending = Join-Path $outputDirectory ([guid]::NewGuid().ToString('N') + '.partial')
 
 try {
     $segments = [System.Collections.Generic.List[string]]::new()
@@ -760,12 +791,19 @@ try {
         "-map", "0",
         "-c", "copy",
         "-movflags", "+faststart",
-        $outputFullPath
+        "-f", "mp4",
+        $pending
     )
 
-    Invoke-RepairCommand -Step "concat final" -CommandArgs $concatArgs -OutputFile $outputFullPath
-    Test-RepairedOutput -OutputFile $outputFullPath
-    $keepOutput = $true
+    Invoke-RepairCommand -Step "concat final" -CommandArgs $concatArgs -OutputFile $pending
+    if ($StageForRouter) {
+        [IO.File]::Move($pending, $outputFullPath)
+        Write-Host 'Unverified partial candidate staged. Router verification is required before publication.'
+        $script:StepRows | Format-Table -AutoSize | Out-String | Write-Host
+        return
+    }
+    Test-RepairedOutput -OutputFile $pending
+    [IO.File]::Move($pending, $outputFullPath)
 
     Write-Host "------------------------------------------------------------------"
     Write-Host "Repair output: $outputFullPath" -ForegroundColor Green
@@ -787,7 +825,7 @@ finally {
     elseif (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force
     }
-    if ((-not $keepOutput) -and (Test-Path -LiteralPath $outputFullPath -PathType Leaf)) {
-        Remove-Item -LiteralPath $outputFullPath -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $pending -PathType Leaf) {
+        Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue
     }
 }

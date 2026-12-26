@@ -17,7 +17,10 @@
            visible on shrink; a cursor on the last row pushes the header off-screen);
          - redraw waits until the size is stable for SettleMilliseconds, and a frame is
            discarded if the size changed while it was being built;
-         - resize is checked before every key; one key -> one state change -> one frame;
+         - resize is checked before every key; every key is applied once, in order; a run
+           of the same held key queued behind a slow frame is applied before the next
+           frame (no overshoot after release), keys are read on every loop pass (OnPoll
+           cannot starve them) and background redraws are throttled (CT-017);
          - Ctrl+C is read as a key so cleanup always runs; host restored in finally.
       2. Design language: truecolor gradient header, rounded cards with icon titles,
          full-width status banners, powerline key chips, spinner step lists, stacked
@@ -32,7 +35,7 @@
     Read README.md next to this file for the contract, lessons and a usage example.
 #>
 
-$script:TuiVersion = '1.2.0'
+$script:TuiVersion = '1.3.1'
 $E = [char]27
 $script:Reset = "$E[0m"
 $script:Invariant = [System.Globalization.CultureInfo]::InvariantCulture
@@ -536,16 +539,22 @@ function Sync-TuiSelection($Selection, $Items) {
     $visible = [System.Collections.Generic.List[object]]::new()
     $keys = [System.Collections.Generic.List[string]]::new()
     $total = 0
+    # Same rule as Test-TuiFilterMatch, with the terms split once per sync instead of once per item.
+    $terms = [string[]]@(if ($Selection.Filter) { foreach ($t in ([string]$Selection.Filter -split '\s+')) { if ($t) { $t } } })
     foreach ($item in $Items) {
         if ($null -eq $item) { continue }
         $total++
-        if ($Selection.Filter) {
-            $search = Get-TuiField $item 'Search'
-            if ($null -eq $search) { $search = $script:AnsiToken.Replace((@(Get-TuiField $item 'Cells' @()) -join ' '), '') }
-            if (-not (Test-TuiFilterMatch $Selection.Filter $search)) { continue }
+        # Hashtable items (the documented shape) are read directly: this runs for every item, every frame.
+        $map = $item -is [System.Collections.IDictionary]
+        if ($terms.Count) {
+            $search = if ($map) { $item['Search'] } else { Get-TuiField $item 'Search' }
+            $search = if ($null -eq $search) { $script:AnsiToken.Replace((@(Get-TuiField $item 'Cells' @()) -join ' '), '') } else { [string]$search }
+            $match = $true
+            foreach ($t in $terms) { if ($search.IndexOf($t, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $match = $false; break } }
+            if (-not $match) { continue }
         }
         $visible.Add($item)
-        $keys.Add([string](Get-TuiField $item 'Key'))
+        $keys.Add([string]$(if ($map) { $item['Key'] } else { Get-TuiField $item 'Key' }))
     }
     $Selection.Keys = $keys.ToArray()
     $Selection.Count = $keys.Count
@@ -636,15 +645,19 @@ function Get-TuiListStatus($Selection) {
     flexible column takes the rounding remainder, so a right-aligned last column ends exactly
     at the edge. -MaxRows (0 = all) windows the item rows around the cursor; the window and the
     selected row's line are recorded in $Selection.View and $Selection.Line.
+    -Synced: $Items is what Sync-TuiSelection just returned for this frame, so the list skips
+    a second filter pass (a screen that syncs first for its layout should pass it).
 #>
 function TuiList {
     param(
         $Columns, $Items, $Selection, [int]$Width, [int]$MaxRows = 0, [int]$Gap = 2,
         [string]$Accent = 'Violet', [string]$MarkAccent = 'Teal', [switch]$NoMarks, [switch]$NoHeader,
-        [string]$Empty = 'Nothing to show'
+        [string]$Empty = 'Nothing to show', [switch]$Synced
     )
     $Width = [Math]::Max(8, $Width)
-    $visibleItems = Sync-TuiSelection $Selection $Items
+    # Assign inside the branches: an if-statement's output unrolls a one-item array to the bare item.
+    if ($Synced) { [object[]]$visibleItems = @($Items) } else { [object[]]$visibleItems = Sync-TuiSelection $Selection $Items }
+    if ($Synced -and $visibleItems.Count -ne $Selection.Count) { throw 'TuiList -Synced: pass the items Sync-TuiSelection returned for this frame.' }
     $lines = [System.Collections.Generic.List[string]]::new()
 
     if ($Selection.Editing -or $Selection.Filter) {
@@ -707,6 +720,8 @@ function TuiList {
     $last = [Math]::Min($Selection.Count, $view.Offset + $rows) - 1
     for ($i = $view.Offset; $i -le $last; $i++) {
         $item = $visibleItems[$i]
+        # -Synced: a same-length but different array would draw one item and mark/open another.
+        if ($Synced -and [string](Get-TuiField $item 'Key') -cne $Selection.Keys[$i]) { throw 'TuiList -Synced: the items do not match the last Sync-TuiSelection (row keys differ).' }
         $selected = $i -eq $Selection.Index
         $cursor = if ($selected) { TuiBold $Accent $TuiGlyph.Right } else { ' ' }
         $mark = ''
@@ -808,6 +823,20 @@ function Test-TuiQuitKey([System.ConsoleKeyInfo]$Key) {
     ($Key.Key -eq 'C' -and ($Key.Modifiers -band [ConsoleModifiers]::Control))
 }
 
+# Host access used by Invoke-TuiLoop. Kept as separate functions so the regression suite can
+# replace them inside the module with a virtual clock and keyboard (loop simulation, CT-017).
+function Get-TuiNow { [datetime]::Now }
+function Test-TuiKeyAvailable { [Console]::KeyAvailable }
+function Read-TuiKey { [Console]::ReadKey($true) }
+function Wait-TuiIdle([int]$Milliseconds) { Start-Sleep -Milliseconds $Milliseconds }
+
+$script:TuiLoopStats = @{ Frames = 0; Keys = 0; Coalesced = 0; LastFrameMs = 0.0; MaxFrameMs = 0.0 }
+
+# Counters of the current/last Invoke-TuiLoop run (for timing hooks and tests): Frames
+# written, Keys applied, Coalesced (keys applied in a run behind a slow frame), LastFrameMs and
+# MaxFrameMs (Render plus write).
+function Get-TuiLoopStats { $script:TuiLoopStats.Clone() }
+
 <#
     Runs the event loop until -OnKey returns $false.
       -Render  { param($Width, $Height) ... return lines (use New-TuiFrame) }
@@ -815,6 +844,21 @@ function Test-TuiQuitKey([System.ConsoleKeyInfo]$Key) {
       -OnPoll  { ... return $true when background state changed }      (optional)
       -Animate { ... return $true while a spinner/clock must keep moving } (optional)
     Callbacks run in the caller's scope, so they can update the caller's state.
+
+    Keys (CT-017). Every key is applied once, in order; none is dropped. Keys are read on every
+    pass, also right after a frame, so an OnPoll that keeps reporting changes cannot starve them.
+    When a frame takes longer than the key repeat (about 33 ms), a held key queues up; the
+    queued run of that same key (one of -CoalesceKeys, default Up/Down arrows and Backspace) is
+    applied before the next frame instead of one frame per key, so the selection stops when the
+    key is released. Add a key to -CoalesceKeys only when its handler needs nothing that Render
+    refreshes: PageUp/PageDown page by View.Visible, which the layout of the newly selected item
+    can change, and Left/Right often switch tabs or screens, so they are not in the default. A different key ends the run and waits for the next frame,
+    and a size change ends it too (the size is checked before every key). With fast frames
+    nothing is queued and the loop stays one key -> one frame. -CoalesceKeys @() turns it off.
+    A run also ends after -MaxKeysPerFrame keys or -MaxRunMilliseconds (50), so a slow OnKey
+    still gets a frame between runs (the run's remaining keys wait, none is dropped).
+    -PollFrameMilliseconds: an OnPoll change redraws at most this often (keys, resizes and the
+    spinner still redraw at once). Raise it when background results arrive in bursts.
 #>
 function Invoke-TuiLoop {
     param(
@@ -824,36 +868,74 @@ function Invoke-TuiLoop {
         [scriptblock]$Animate,
         [int]$TickMilliseconds = 100,
         [int]$SettleMilliseconds = 30,
-        [int]$IdleMilliseconds = 15
+        [int]$IdleMilliseconds = 15,
+        [int]$PollFrameMilliseconds = 100,
+        [ConsoleKey[]]$CoalesceKeys = @('UpArrow', 'DownArrow', 'Backspace'),
+        [int]$MaxKeysPerFrame = 64,
+        [int]$MaxRunMilliseconds = 50
     )
+    $stats = $script:TuiLoopStats = @{ Frames = 0; Keys = 0; Coalesced = 0; LastFrameMs = 0.0; MaxFrameMs = 0.0 }
+    $coalesce = [System.Collections.Generic.HashSet[ConsoleKey]]::new([ConsoleKey[]]@($CoalesceKeys))
     $lastSize = ''
     $resizedAt = [datetime]::MinValue
     $lastTick = [datetime]::MinValue
+    $lastFrame = [datetime]::MinValue
     $dirty = $true
+    $pollDirty = $false
+    $pending = $null
     while ($true) {
-        if ($OnPoll -and [bool](& $OnPoll)) { $dirty = $true }
+        if ($OnPoll -and [bool](& $OnPoll)) { $pollDirty = $true }
         $size = Get-TuiWindowSize
         $w = $size[0]; $h = $size[1]
-        $now = [datetime]::Now
-        $key = "$w x $h"
-        if ($key -ne $lastSize) { $lastSize = $key; $resizedAt = $now; $dirty = $true }
+        $now = Get-TuiNow
+        $sizeKey = "$w x $h"
+        if ($sizeKey -ne $lastSize) { $lastSize = $sizeKey; $resizedAt = $now; $dirty = $true }
         if ($Animate -and ($now - $lastTick).TotalMilliseconds -ge $TickMilliseconds -and [bool](& $Animate)) {
             $script:TuiTick++; $lastTick = $now; $dirty = $true
         }
+        if ($pollDirty -and ($now - $lastFrame).TotalMilliseconds -ge $PollFrameMilliseconds) { $dirty = $true }
         # During a resize drag keep the last frame (it clips, never wraps) and redraw once
         # the size has been stable briefly; drop frames built for a size that changed.
+        $drew = $false
         if ($dirty -and ($now - $resizedAt).TotalMilliseconds -ge $SettleMilliseconds) {
             $frame = [string[]](& $Render $w $h)
             $after = Get-TuiWindowSize
-            if ($after[0] -eq $w -and $after[1] -eq $h) { Write-TuiFrame $frame $w $h; $dirty = $false }
+            if ($after[0] -eq $w -and $after[1] -eq $h) {
+                Write-TuiFrame $frame $w $h
+                $dirty = $false; $pollDirty = $false
+                $lastFrame = Get-TuiNow
+                $ms = ($lastFrame - $now).TotalMilliseconds
+                $stats.Frames++; $stats.LastFrameMs = $ms
+                if ($ms -gt $stats.MaxFrameMs) { $stats.MaxFrameMs = $ms }
+            } else {
+                continue  # the size changed during the build: notice it before the next key
+            }
+            $drew = $true
+        }
+        # Keys on every pass, also right after a frame: OnPoll cannot starve them (CT-017).
+        $key = $pending
+        $pending = $null
+        if ($null -eq $key -and (Test-TuiKeyAvailable)) { $key = Read-TuiKey }
+        if ($null -eq $key) {
+            if (-not $drew) { Wait-TuiIdle $IdleMilliseconds }
             continue
         }
-        if ([Console]::KeyAvailable) {
-            $result = & $OnKey ([Console]::ReadKey($true))
-            if ($result -is [bool] -and -not $result) { break }
-            $dirty = $true
-        } else {
-            Start-Sleep -Milliseconds $IdleMilliseconds
+        $applied = 0
+        $runStart = Get-TuiNow
+        while ($true) {
+            $result = & $OnKey $key
+            if ($result -is [bool] -and -not $result) { return }
+            $dirty = $true; $applied++; $stats.Keys++
+            # A held key queued behind a slow frame: apply the rest of its run before drawing.
+            # The time budget keeps a slow handler from holding the screen still for the whole hold.
+            if (-not $coalesce.Contains($key.Key) -or $applied -ge $MaxKeysPerFrame -or -not (Test-TuiKeyAvailable)) { break }
+            if (((Get-TuiNow) - $runStart).TotalMilliseconds -ge $MaxRunMilliseconds) { break }
+            $sizeNow = Get-TuiWindowSize
+            if ($sizeNow[0] -ne $w -or $sizeNow[1] -ne $h) { break }  # resize first; the key stays queued
+            $next = Read-TuiKey
+            if ($next.Key -ne $key.Key -or $next.Modifiers -ne $key.Modifiers -or $next.KeyChar -cne $key.KeyChar) { $pending = $next; break }
+            $key = $next
+            $stats.Coalesced++
         }
     }
 }
@@ -959,7 +1041,7 @@ Export-ModuleMember -Variable TuiTheme, TuiGlyph, TuiEmoji -Function @(
     'New-TuiScroll', 'Invoke-TuiScrollKey', 'Set-TuiScrollFocus', 'Get-TuiBodyHeight', 'New-TuiFrame',
     'New-TuiSelection', 'Test-TuiFilterMatch', 'Sync-TuiSelection', 'Invoke-TuiSelectionKey', 'Get-TuiListHeight',
     'Get-TuiListStatus', 'TuiList', 'Get-TuiDetailLayout',
-    'Get-TuiWindowSize', 'Start-TuiSession', 'Stop-TuiSession', 'Get-TuiFrameText', 'Write-TuiFrame', 'Test-TuiQuitKey', 'Invoke-TuiLoop',
+    'Get-TuiWindowSize', 'Start-TuiSession', 'Stop-TuiSession', 'Get-TuiFrameText', 'Write-TuiFrame', 'Test-TuiQuitKey', 'Invoke-TuiLoop', 'Get-TuiLoopStats',
     'Start-TuiProcess', 'Receive-TuiProcessLines', 'Send-TuiProcessLine', 'Stop-TuiProcess',
     'ConvertTo-TuiHtml', 'Export-TuiPreview'
 )

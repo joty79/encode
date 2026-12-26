@@ -22,6 +22,8 @@
 .PARAMETER NoUI
     Plain output and text choices for automation or redirected terminals.
     Progress heartbeats and per-stage timings remain in the output.
+.PARAMETER LegacyPacketRepair
+    Run the separate packet detection and duplicate backend verification for comparison.
 .NOTES
     Exit 0: no detected problems or verified repair; 1: execution/verification
     failure; 2: recognized repair proposed but not executed; 3: manual review.
@@ -35,6 +37,7 @@ param(
     [switch]$Repair,
     [switch]$AllowRangeRemoval,
     [switch]$NoUI,
+    [switch]$LegacyPacketRepair,
     [ValidateRange(0.1, 120.0)][double]$MaxRemovedSeconds = 30.0,
     [ValidateSet('h264_nvenc', 'libx264')][string]$Encoder = 'libx264'
 )
@@ -102,10 +105,7 @@ function Invoke-RepairProcess {
             } else {
                 $detail = 'Working (this stage does not report a percentage)'
                 if ($Label -eq 'render-packets') {
-                    $detail = 'Backend is copying/patching segments or running its full decode check'
-                    if ([IO.File]::Exists($stage)) {
-                        $detail = 'Joined output created; backend is verifying full video/audio decode'
-                    }
+                    $detail = 'Locating damage, checking the removal limit and joining retained segments'
                 }
                 Update-RepairActivity $activity $detail
             }
@@ -265,20 +265,39 @@ try {
                 $shellExe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
                 $baseArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
                     (Join-Path $PSScriptRoot 'Repair-DamagedVideo.ps1'), '-Path', $realigned)
-                $detection = Invoke-RepairProcess -Exe $shellExe -CommandArgs ($baseArgs + @('-DetectOnly')) -Label 'realigned-detection'
-                if ($detection.ExitCode -ne 2 -or $detection.Stdout -notmatch 'Planned removal: (\d{2}:\d{2}:\d{2}\.\d+)') { throw 'Realigned repair plan was not recognized.' }
-                $removed = [TimeSpan]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture).TotalSeconds
+                # The child enforces the limit on the exact in-memory plan it will
+                # render. Hold the intermediate read-only across detection and use.
+                $limit = $MaxRemovedSeconds.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
+                $baseArgs += @('-MaxRemovedSeconds', $limit)
+                $readLock = [IO.File]::Open($realigned, 'Open', 'Read', 'Read')
+                try {
+                    if ($LegacyPacketRepair) {
+                        $detection = Invoke-RepairProcess -Exe $shellExe -CommandArgs ($baseArgs + @('-DetectOnly')) -Label 'realigned-detection'
+                        if ($detection.ExitCode -ne 2) { throw 'Realigned repair plan was not recognized or exceeds the removal limit.' }
+                        $baseArgs += @('-OutputPath', $stage)
+                    } else {
+                        $stage = Join-Path $script:ReportDirectory 'candidate.partial'
+                        $baseArgs += '-StageForRouter'
+                    }
+                    $render = Invoke-RepairProcess -Exe $shellExe -CommandArgs ($baseArgs + @('-Encoder', $Encoder, '-KeepTemp')) -Label 'render-packets'
+                } finally { $readLock.Dispose() }
+                $planLines = [regex]::Matches($render.Stdout, '(?m)^RemovalSeconds=([0-9.eE+-]+)\r?$')
+                if ($planLines.Count -ne 1) { throw 'Missing or ambiguous packet repair plan. See render-packets logs.' }
+                $removed = [double]::Parse($planLines[0].Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
                 $script:Report.PlannedRemovedSeconds = $removed
-                if ($removed -le 0 -or $removed -gt $MaxRemovedSeconds) { throw "Planned removal $removed exceeds the permitted bound. No final repair rendered." }
-                $render = Invoke-RepairProcess -Exe $shellExe -CommandArgs ($baseArgs + @('-OutputPath', $stage, '-Encoder', $Encoder, '-KeepTemp')) -Label 'render-packets'
-                if ($render.ExitCode -notin @(0,3)) { throw 'Packet repair failed validation; see render-packets logs.' }
+                if (-not ($removed -gt 0 -and $removed -le $MaxRemovedSeconds)) { throw "Planned removal $removed exceeds the permitted bound. No final repair rendered." }
+                if ($render.ExitCode -ne 0 -and -not ($LegacyPacketRepair -and $render.ExitCode -eq 3)) {
+                    throw 'Packet repair failed. See render-packets logs.'
+                }
             }
             $outputProbe = Get-RepairProbe -InputFile $stage -Label 'output-probe'
             if (-not [string]::IsNullOrWhiteSpace($outputProbe.Diagnostics)) { throw 'Output container still produces probe warnings.' }
             $outputStreams = @($outputProbe.Data.streams)
             if ($outputStreams.Count -ne $streams.Count) { throw 'Output stream count changed unexpectedly.' }
             $outVideo = @($outputStreams | Where-Object { $_.codec_type -eq 'video' })[0]
-            if ($outVideo.codec_name -ne $videos[0].codec_name -or $outVideo.width -ne $videos[0].width -or $outVideo.height -ne $videos[0].height) { throw 'Output video characteristics changed unexpectedly.' }
+            if (@($outputStreams | Where-Object { $_.codec_type -eq 'video' }).Count -ne 1 -or
+                @($outputStreams | Where-Object { $_.codec_type -eq 'audio' }).Count -ne $audios.Count -or
+                $outVideo.codec_name -ne $videos[0].codec_name -or $outVideo.width -ne $videos[0].width -or $outVideo.height -ne $videos[0].height) { throw 'Output video/audio characteristics changed unexpectedly.' }
             $inputDuration = [double]::Parse([string]$probe.Data.format.duration, [Globalization.CultureInfo]::InvariantCulture)
             $outputDuration = [double]::Parse([string]$outputProbe.Data.format.duration, [Globalization.CultureInfo]::InvariantCulture)
             $script:RepairDuration = $outputDuration

@@ -50,6 +50,11 @@ temporary directory, validates the result with SeConv, and only then moves it ne
 to the source. `Convert-to-SRT.vbs` is the hidden Explorer runner and resolves the
 PowerShell script relative to its own location.
 
+For a folder, the script converts its top-level VTT files with up to four workers
+in PowerShell 7. Use `-Jobs 1` for serial conversion or set a limit up to 8. Windows
+PowerShell 5.1 runs serially. Each file has its own SeConv validation. The batch
+returns a failure status if any conversion fails.
+
 ### Extract the only text subtitle from MKV
 
 ```powershell

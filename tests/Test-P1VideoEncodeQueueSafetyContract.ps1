@@ -56,7 +56,10 @@ function Get-FunctionDefinition {
 }
 
 $videoScript = Get-ParsedScript -Path $videoEncoderPath
+$decodeParameter = $videoScript.Ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Decode' }
+Assert-Contract -Condition ($decodeParameter.DefaultValue.SafeGetValue() -ceq 'NVDEC') -Message 'Default to NVDEC for compatible inputs.'
 $queueScript = Get-ParsedScript -Path $queueRunnerPath
+$renderScript = Get-ParsedScript -Path (Join-Path $repoRoot 'Video\lib\VideoRender.ps1')
 
 $invokeExpressionCommands = @($videoScript.Ast.FindAll({
             param($node)
@@ -124,6 +127,7 @@ Assert-Contract -Condition (
     $videoScript.Source -match '\$batchSettingsFile\s*=\s*Join-Path\s+\$PSScriptRoot\s+"queue\\batch_settings\.json"'
 ) -Message 'Batch encoder settings must be portable with the script instead of tied to one machine path.'
 
+$probeFunction = Get-FunctionDefinition -Ast $videoScript.Ast -Name 'Get-VideoInfo'
 $audioFunction = Get-FunctionDefinition -Ast $videoScript.Ast -Name 'Get-AudioSyncAnalysis'
 $unsafeInputPath = 'C:\media\clip & whoami $(not-run).mp4'
 $audioHarnessText = @'
@@ -133,11 +137,12 @@ $global:P1CapturedProbeArguments = @()
 function ffprobe {
     $global:P1CapturedProbeArguments = @($MyInvocation.UnboundArguments)
     $global:LASTEXITCODE = 0
-    '{"streams":[{"codec_type":"video","start_time":"0","duration":"10"},{"codec_type":"audio","codec_name":"aac","sample_rate":"48000","start_time":"0","duration":"10"}],"format":{"duration":"10"}}'
+    '{"streams":[{"codec_type":"video","width":640,"height":480,"r_frame_rate":"25/1","start_time":"0","duration":"10"},{"codec_type":"audio","codec_name":"aac","sample_rate":"48000","start_time":"0","duration":"10"}],"format":{"duration":"10"}}'
 }
-'@ + [Environment]::NewLine + $audioFunction.Extent.Text + @'
+'@ + [Environment]::NewLine + $probeFunction.Extent.Text + [Environment]::NewLine + $audioFunction.Extent.Text + @'
 
-$analysisResult = Get-AudioSyncAnalysis -InputPath $InputPath
+$info = Get-VideoInfo -InputPath $InputPath
+$analysisResult = Get-AudioSyncAnalysis -JsonObj $info.Probe
 [pscustomobject]@{
     Analysis = $analysisResult
     Captured = @($global:P1CapturedProbeArguments)
@@ -150,7 +155,7 @@ Assert-Contract -Condition ($audioResult.Captured.Count -eq 9) -Message 'ffprobe
 Assert-Contract -Condition ($audioResult.Captured[-1] -ceq $unsafeInputPath) -Message 'The complete input path must remain one literal ffprobe argument.'
 Assert-Contract -Condition ($audioResult.Analysis.Text -like 'Audio: AAC*') -Message 'Native ffprobe JSON output must still be parsed.'
 
-$progressFunction = Get-FunctionDefinition -Ast $videoScript.Ast -Name 'Invoke-FFmpegWithProgress'
+$progressFunction = Get-FunctionDefinition -Ast $renderScript.Ast -Name 'Invoke-FFmpegWithProgress'
 $ffmpegHarnessText = @'
 $global:P1ExpectedFFmpegExitCode = 23
 function ffmpeg {
@@ -219,17 +224,15 @@ Assert-Contract -Condition (-not $malformedVideoInfo.Succeeded) -Message 'Incomp
 Assert-Contract -Condition ($malformedVideoInfo.Error -like 'ffprobe returned incomplete*') -Message 'Malformed metadata must report a focused error.'
 
 Assert-Contract -Condition (
-    $videoScript.Source -match '(?s)Remove an older output.*Invoke-FFmpegWithProgress.*if \(\$ffmpegExitCode -ne 0\).*Remove-Item -LiteralPath \$output.*continue'
-) -Message 'A failed FFmpeg run must remove its partial output and skip success reporting.'
+    $renderScript.Source -match '(?s)Invoke-FFmpegWithProgress.*if \(\$ffmpegExitCode -eq 0\).*finally.*Remove-Item -LiteralPath \$stage' -and
+    $renderScript.Source -notmatch 'Remove-Item -LiteralPath \$target'
+) -Message 'Failures must clean up private staging only.'
 Assert-Contract -Condition (
-    $videoScript.Source -match '(?s)\$outputProbeExitCode = \$LASTEXITCODE.*if \(\$outputProbeExitCode -ne 0 -or -not \$outRes\).*continue.*Write-Host "DONE"'
-) -Message 'DONE must only be reachable after output validation succeeds.'
-
-$childExitCaptures = [regex]::Matches(
-    $queueScript.Source,
-    '(?m)^\s*& pwsh .*\r?\n\s*\$(?:firstEncoderExitCode|encoderExitCode) = \$LASTEXITCODE\s*$'
-)
-Assert-Contract -Condition ($childExitCaptures.Count -eq 2) -Message 'Both child encoder invocations must immediately capture LASTEXITCODE.'
+    $renderScript.Source -match '(?s)\$outputProbeExitCode = \$LASTEXITCODE.*if \(\$outputProbeExitCode -ne 0\).*throw.*\[IO.File\]::Move\(\$stage, \$target\).*Write-Host "DONE'
+) -Message 'DONE must follow successful validation and publication without overwrite.'
+Assert-Contract -Condition (
+    $queueScript.Source -match '(?s)Get-VideoBatch -Paths \$items.*& \$encoder -QueuePlan \$plan -Completed \$completed -Checkpoint \$checkpoint\s+\$encoderExitCode = \$LASTEXITCODE'
+) -Message 'One preflighted batch must capture the encoder result immediately.'
 
 $queueStateFunction = Get-FunctionDefinition -Ast $queueScript.Ast -Name 'Set-QueueAfterEncoding'
 $queueHarnessText = @'

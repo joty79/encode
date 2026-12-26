@@ -6,10 +6,12 @@ param(
 # ===============================
 # CONFIG
 # ===============================
-$queueDir = "D:\Users\joty79\scripts\encode\Video\queue"
+$queueDir = Join-Path $PSScriptRoot 'queue'
+. (Join-Path $PSScriptRoot 'lib\VideoBatch.ps1')
 $queueFile = Join-Path $queueDir "queue.txt"
 # 🔸 NEW: Error Log for silent failures
 $errorLog = Join-Path $queueDir "add_errors.log"
+[void][IO.Directory]::CreateDirectory($queueDir)
 
 # Helper function to log silent errors
 function Log-Error {
@@ -32,79 +34,37 @@ catch {
 }
 
 # ===============================
-# ENSURE QUEUE DIR EXISTS
-# ===============================
-if (-not (Test-Path -LiteralPath $queueDir)) {
-    New-Item -ItemType Directory -Path $queueDir | Out-Null
-}
-
-# ===============================
 # SMART DUPLICATE DETECTION
 # ===============================
-$existingItems = @()
-if (Test-Path -LiteralPath $queueFile) {
-    $existingItems = Get-Content -LiteralPath $queueFile -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -ne "" }
-}
-
-# Check if exact path already exists
-if ($existingItems -contains $fullPath) {
-    exit 0
-}
-
-# Determine if target is file or folder
-$isFile = Test-Path -LiteralPath $fullPath -PathType Leaf
-
-if ($isFile) {
-    # Adding a FILE - check if parent folder is already in queue
-    $parentFolder = Split-Path $fullPath -Parent
-    
-    foreach ($item in $existingItems) {
-        # 🔸 FIX 3: LiteralPath prevents crash on existing items with []
-        if (Test-Path -LiteralPath $item -PathType Container) {
-            # Item is a folder - check if our file is inside it
-            if ($fullPath.StartsWith($item + "\")) {
-                exit 0
-            }
-        }
-    }
-}
-else {
-    # Adding a FOLDER - remove any individual files that are children
-    $childFilesRemoved = @()
-    $cleanedItems = @()
-    
-    foreach ($item in $existingItems) {
-        if (Test-Path -LiteralPath $item -PathType Leaf) {
-            # Item is a file - check if it's inside our folder
-            if ($item.StartsWith($fullPath + "\")) {
-                $childFilesRemoved += $item
-            }
-            else {
-                $cleanedItems += $item
-            }
-        }
-        else {
-            $cleanedItems += $item
-        }
-    }
-    
-    # If we removed any child files, update the queue
-    if ($childFilesRemoved.Count -gt 0) {
-        if ($cleanedItems.Count -eq 0) {
-            Remove-Item -LiteralPath $queueFile -Force -ErrorAction SilentlyContinue
-        }
-        else {
-            $cleanedItems | Set-Content -LiteralPath $queueFile -Encoding UTF8
-        }
-    }
-}
-
-# ===============================
-# APPEND TO QUEUE
-# ===============================
+$lock = $null
 try {
-    Add-Content -LiteralPath $queueFile -Value $fullPath -Encoding UTF8 -ErrorAction Stop
+    $extensions = Get-VideoBatchExtensions
+    $isFile = Test-Path -LiteralPath $fullPath -PathType Leaf -ErrorAction Stop
+    $lock = Enter-VideoQueueLock $queueFile
+    $items = @(Get-VideoQueueItems $queueFile -Locked)
+    if ($items -contains $fullPath) { exit 0 }
+    if ($isFile) {
+        if ([IO.Path]::GetExtension($fullPath) -in $extensions -and
+            $items -contains [IO.Path]::GetDirectoryName($fullPath)) { exit 0 }
+    } elseif (-not [IO.File]::Exists("$queueFile.run.lock")) {
+        # Never change the active batch's prefix. Only direct, supported files are covered.
+        $items = @($items | Where-Object {
+            -not ([IO.Path]::GetExtension($_) -in $extensions -and
+                [IO.Path]::GetDirectoryName($_) -eq $fullPath -and [IO.File]::Exists($_))
+        })
+    }
+    $stage = "$queueFile.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllLines($stage, [string[]]($items + $fullPath), [Text.UTF8Encoding]::new($true))
+        if ([IO.File]::Exists($queueFile)) { [IO.File]::Replace($stage, $queueFile, [NullString]::Value) }
+        else { [IO.File]::Move($stage, $queueFile) }
+    } finally {
+        if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+    }
+} catch {
+    Log-Error "Could not update the queue. $($_.Exception.Message)"
+    exit 1
+} finally {
+    if ($lock) { $lock.Dispose() }
 }
-catch {
-    Log-Error "Critical: Could not write to queue file. Locked?"
-}
+exit 0

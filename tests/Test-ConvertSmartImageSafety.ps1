@@ -24,11 +24,12 @@ function Assert-Condition {
 }
 
 function Invoke-ConversionScript {
-    param([Parameter(Mandatory = $true)][string]$InputPath)
+    param([Parameter(Mandatory = $true)][string]$InputPath, [int]$Jobs = 0)
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
     $startInfo.Arguments = ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Path "{1}"' -f $scriptPath, $InputPath)
+    if ($Jobs) { $startInfo.Arguments += " -Jobs $Jobs" }
     $startInfo.UseShellExecute = $false
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
@@ -134,6 +135,39 @@ try {
     Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $mixedDir 'converted\bad.jpg'))) 'Invalid image must leave no partial output.'
     Assert-Condition (Test-Path -LiteralPath $mixedGood -PathType Leaf) 'Mixed-folder valid source must be preserved.'
     Assert-Condition (Test-Path -LiteralPath $mixedBad -PathType Leaf) 'Mixed-folder invalid source must be preserved.'
+
+    foreach ($jobs in 1, 4) {
+        $batch = New-TestDirectory -Name "folder-$jobs"
+        [IO.File]::Copy($staticInput, (Join-Path $batch 'same.webp'))
+        [IO.File]::Copy($avifInput, (Join-Path $batch 'same.avif'))
+        [IO.File]::Copy($animatedInput, (Join-Path $batch 'animated.webp'))
+        & $magick -size 40x40 xc:none -fill red -draw 'circle 20,20 30,30' (Join-Path $batch 'alpha.webp')
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to create a transparent WebP fixture.' }
+        $run = Invoke-ConversionScript -InputPath $batch -Jobs $jobs
+        Assert-Condition ($run.ExitCode -ne 0 -and $run.Combined -match '3 succeeded, 1 failed') "Jobs $jobs must report the same-stem collision."
+        $winner = Join-Path $batch 'converted\same.jpg'
+        Assert-Condition ((Get-FileHash -LiteralPath $winner).Hash -eq (Get-FileHash -LiteralPath $avifOutput).Hash) "Jobs $jobs must keep the first same-stem result."
+        $opaque = & $magick identify -format '%[opaque]' (Join-Path $batch 'converted\alpha.png')
+        Assert-Condition ($LASTEXITCODE -eq 0 -and $opaque -eq 'False') "Jobs $jobs must retain transparency in PNG."
+        Assert-Condition (Test-Path -LiteralPath (Join-Path $batch 'animation\animated.mp4') -PathType Leaf) "Jobs $jobs must convert the animation."
+        Assert-Condition (@(Get-ChildItem -LiteralPath $batch -File -Recurse -Filter '.encode-*' -Force).Count -eq 0) "Jobs $jobs must remove staging files."
+    }
+
+    # A second writer creates the final file after the initial existence check.
+    $race = New-TestDirectory -Name 'race'
+    $raceInput = Join-Path $race 'other.webp'
+    [IO.File]::Copy($staticInput, $raceInput)
+    $raceResult = & {
+        . (Join-Path $repoRoot 'Video\lib\SmartImage.ps1')
+        function Convert-StaticImage($MagickPath, $InputPath, $OutputPath, $TargetFormat) {
+            [IO.File]::WriteAllText($OutputPath, 'new converted data')
+            [IO.File]::WriteAllText((Join-Path $race 'converted\other.jpg'), 'other writer')
+        }
+        Invoke-ImageFile -FilePath $raceInput -MagickPath $magick -FfprobePath $ffprobe
+    }
+    Assert-Condition ([bool]$raceResult.Failure) 'The losing writer must report a failure.'
+    Assert-Condition ([IO.File]::ReadAllText((Join-Path $race 'converted\other.jpg')) -eq 'other writer') 'A racing writer must retain its file.'
+    Assert-Condition (@(Get-ChildItem -LiteralPath $race -File -Recurse -Filter '.encode-*' -Force).Count -eq 0) 'A failed publish must remove only its own staged image.'
 
     $unsupportedDir = New-TestDirectory -Name 'unsupported'
     $unsupportedFile = Join-Path $unsupportedDir 'note.txt'

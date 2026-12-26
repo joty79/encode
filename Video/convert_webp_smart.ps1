@@ -3,7 +3,10 @@ param (
     [Parameter(Mandatory = $true)]
     [string]$Path,
 
-    [switch]$PauseAtEnd
+    [switch]$PauseAtEnd,
+
+    # 0 = automatic. Animations always run one at a time.
+    [ValidateRange(0, 8)][int]$Jobs = 0
 )
 
 Set-StrictMode -Version Latest
@@ -12,6 +15,8 @@ $ErrorActionPreference = 'Stop'
 $supportedExtensions = @('.webp', '.avif', '.heic', '.heif')
 $script:ffmpegPath = $null
 $script:ffprobePath = $null
+$imageLibrary = Join-Path $PSScriptRoot 'lib\SmartImage.ps1'
+. $imageLibrary
 
 function Wait-ForUserIfRequested {
     if ($PauseAtEnd) {
@@ -45,119 +50,6 @@ function Resolve-Application {
     throw "$Name was not found on PATH or at a known installation path."
 }
 
-function Remove-FailedOutput {
-    param([Parameter(Mandatory = $true)][string]$OutputPath)
-
-    if (Test-Path -LiteralPath $OutputPath -PathType Leaf) {
-        Remove-Item -LiteralPath $OutputPath -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Get-ImageFrameCount {
-    param(
-        [Parameter(Mandatory = $true)][string]$MagickPath,
-        [Parameter(Mandatory = $true)][string]$InputPath
-    )
-
-    if (-not $script:ffprobePath) {
-        try {
-            $script:ffprobePath = Resolve-Application -Name 'ffprobe'
-        } catch {}
-    }
-
-    # 1. Fast probe via ffprobe to detect animated containers without loading all frames into RAM
-    if ($script:ffprobePath) {
-        $probeOut = @(& $script:ffprobePath -v error -show_entries format=format_name -show_entries stream=codec_name -of json $InputPath 2>&1)
-        if ($LASTEXITCODE -eq 0 -and $probeOut.Count -gt 0) {
-            try {
-                $json = ($probeOut -join "`n") | ConvertFrom-Json
-                if ($json.format.format_name -match 'webp_anim|gif|apng') {
-                    return 2
-                }
-                foreach ($s in $json.streams) {
-                    if ($s.codec_name -match 'webp_anim|gif|apng') {
-                        return 2
-                    }
-                }
-            } catch {}
-        }
-    }
-
-    # 2. ImageMagick identify with fallback
-    $identifyOutput = @(& $MagickPath identify `
-        -limit thread 4 `
-        -limit memory 768MiB `
-        -limit map 2GiB `
-        -limit disk 2GiB `
-        -limit time 240 `
-        -format '%n\n' $InputPath 2>&1)
-    $identifyExitCode = $LASTEXITCODE
-
-    if ($identifyExitCode -eq 0 -and $identifyOutput.Count -gt 0) {
-        $frameCountText = $identifyOutput[0].ToString().Trim()
-        $frameCount = 0
-        if ([int]::TryParse($frameCountText, [ref]$frameCount) -and $frameCount -ge 1) {
-            return $frameCount
-        }
-    }
-
-    # 3. If ImageMagick failed due to huge frame list on an animated file, check if ffprobe can decode frames
-    if ($identifyOutput -join ' ' -match 'list length exceeds limit') {
-        return 2
-    }
-
-    throw "Image identification failed with exit code $identifyExitCode. $($identifyOutput -join [Environment]::NewLine)"
-}
-
-function Test-HasTransparency {
-    param(
-        [Parameter(Mandatory = $true)][string]$MagickPath,
-        [Parameter(Mandatory = $true)][string]$InputPath
-    )
-
-    $opaqueCheck = @(& $MagickPath identify -format '%[opaque]' $InputPath 2>&1)
-    if ($LASTEXITCODE -eq 0 -and $opaqueCheck.Count -gt 0) {
-        $val = ($opaqueCheck -join '').Trim()
-        if ($val -eq 'False') {
-            return $true
-        }
-    }
-    return $false
-}
-
-function Convert-StaticImage {
-    param(
-        [Parameter(Mandatory = $true)][string]$MagickPath,
-        [Parameter(Mandatory = $true)][string]$InputPath,
-        [Parameter(Mandatory = $true)][string]$OutputPath,
-        [Parameter(Mandatory = $true)][string]$TargetFormat
-    )
-
-    $quality = if ($TargetFormat -eq 'PNG') { 95 } else { 90 }
-    $convertOutput = @(& $MagickPath `
-        -limit thread 4 `
-        -limit memory 768MiB `
-        -limit map 2GiB `
-        -limit disk 2GiB `
-        -limit time 240 `
-        $InputPath -quality $quality $OutputPath 2>&1)
-    $convertExitCode = $LASTEXITCODE
-
-    if ($convertExitCode -ne 0) {
-        Remove-FailedOutput -OutputPath $OutputPath
-        throw "ImageMagick conversion failed with exit code $convertExitCode. $($convertOutput -join [Environment]::NewLine)"
-    }
-
-    $validationOutput = @(& $MagickPath identify -format '%m %w %h' $OutputPath 2>&1)
-    $validationExitCode = $LASTEXITCODE
-    $validationText = ($validationOutput -join ' ').Trim()
-    $pattern = if ($TargetFormat -eq 'PNG') { '^PNG\s+\d+\s+\d+$' } else { '^JPEG\s+\d+\s+\d+$' }
-    if ($validationExitCode -ne 0 -or $validationText -notmatch $pattern) {
-        Remove-FailedOutput -OutputPath $OutputPath
-        throw "Static output validation failed. $validationText"
-    }
-}
-
 function Convert-AnimatedImage {
     param(
         [Parameter(Mandatory = $true)][string]$InputPath,
@@ -175,7 +67,6 @@ function Convert-AnimatedImage {
     $convertExitCode = $LASTEXITCODE
 
     if ($convertExitCode -ne 0) {
-        Remove-FailedOutput -OutputPath $OutputPath
         throw "FFmpeg animation conversion failed with exit code $convertExitCode. $($convertOutput -join [Environment]::NewLine)"
     }
 
@@ -184,7 +75,6 @@ function Convert-AnimatedImage {
         -of json $OutputPath 2>&1)
     $probeExitCode = $LASTEXITCODE
     if ($probeExitCode -ne 0) {
-        Remove-FailedOutput -OutputPath $OutputPath
         throw "Animated output probe failed with exit code $probeExitCode."
     }
 
@@ -192,7 +82,6 @@ function Convert-AnimatedImage {
         $probe = ($probeOutput -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
     }
     catch {
-        Remove-FailedOutput -OutputPath $OutputPath
         throw 'Animated output probe returned invalid JSON.'
     }
 
@@ -205,14 +94,12 @@ function Convert-AnimatedImage {
         [ref]$duration
     )
     if (-not $hasVideo -or -not $durationIsValid -or $duration -le 0) {
-        Remove-FailedOutput -OutputPath $OutputPath
         throw 'Animated output validation did not find a positive-duration video stream.'
     }
 
     $decodeOutput = @(& $script:ffmpegPath -hide_banner -v error -i $OutputPath -f null - 2>&1)
     $decodeExitCode = $LASTEXITCODE
     if ($decodeExitCode -ne 0) {
-        Remove-FailedOutput -OutputPath $OutputPath
         throw "Animated output full-decode validation failed with exit code $decodeExitCode. $($decodeOutput -join [Environment]::NewLine)"
     }
 }
@@ -250,56 +137,54 @@ if ($files.Count -eq 0) {
     throw 'No compatible WebP, AVIF, HEIC, or HEIF files were found.'
 }
 
+try { $script:ffprobePath = Resolve-Application -Name 'ffprobe' } catch { }
+# A.webp and A.avif might both create A.jpg. Keep each stem in its original sorted order.
+$groups = @($files | Group-Object -Property { [IO.Path]::GetFileNameWithoutExtension($_) })
+$limit = if ($Jobs) { $Jobs } else { [Math]::Max(1, [Math]::Min(4, [Environment]::ProcessorCount -shr 2)) }
+$limit = [Math]::Min($groups.Count, $limit)
+if ($limit -gt 1 -and $PSVersionTable.PSVersion.Major -ge 7) {
+    $ffprobeExe = $script:ffprobePath
+    $results = @($groups | ForEach-Object -Parallel {
+        . $using:imageLibrary
+        foreach ($file in $_.Group) {
+            Invoke-ImageFile -FilePath $file -MagickPath $using:magickPath -FfprobePath $using:ffprobeExe
+        }
+    } -ThrottleLimit $limit)
+}
+else {
+    $results = @(foreach ($file in $files) {
+        Invoke-ImageFile -FilePath $file -MagickPath $magickPath -FfprobePath $script:ffprobePath
+    })
+}
+if ($results.Count -ne $files.Count) { throw 'Some image workers did not return a result.' }
+
 $successCount = 0
 $failureCount = 0
-
-foreach ($filePath in $files) {
-    $fileName = [System.IO.Path]::GetFileName($filePath)
-    $baseDir = [System.IO.Path]::GetDirectoryName($filePath)
-    $fileBaseName = [System.IO.Path]::GetFileNameWithoutExtension($filePath)
-    $outputPath = $null
-    $outputCanBeRemoved = $false
-
-    Write-Host ''
-    Write-Host "Processing: $fileName" -ForegroundColor Cyan
-
+foreach ($result in ($results | Sort-Object Source)) {
     try {
-        $frameCount = Get-ImageFrameCount -MagickPath $magickPath -InputPath $filePath
-        if ($frameCount -gt 1) {
-            $outputDir = [System.IO.Path]::Combine($baseDir, 'animation')
-            $outputPath = [System.IO.Path]::Combine($outputDir, "$fileBaseName.mp4")
-            if ([System.IO.File]::Exists($outputPath)) {
-                throw "Output already exists; nothing was overwritten: $outputPath"
+        if ($result.Failure) { throw $result.Failure }
+        if ($result.Format -eq 'MP4') {
+            # FFmpeg uses multiple cores. Run one animation after the still workers have stopped.
+            $dir = [IO.Path]::GetDirectoryName($result.OutputPath)
+            if ([IO.File]::Exists($result.OutputPath)) {
+                throw "Output already exists; nothing was overwritten: $($result.OutputPath)"
             }
-            $outputCanBeRemoved = $true
-            [void][System.IO.Directory]::CreateDirectory($outputDir)
-            Convert-AnimatedImage -InputPath $filePath -OutputPath $outputPath
-            Write-Host "MP4 created: $outputPath" -ForegroundColor Green
-        }
-        else {
-            $hasTrans = Test-HasTransparency -MagickPath $magickPath -InputPath $filePath
-            $targetFormat = if ($hasTrans) { 'PNG' } else { 'JPEG' }
-            $targetExt = if ($hasTrans) { 'png' } else { 'jpg' }
-
-            $outputDir = [System.IO.Path]::Combine($baseDir, 'converted')
-            $outputPath = [System.IO.Path]::Combine($outputDir, "$fileBaseName.$targetExt")
-            if ([System.IO.File]::Exists($outputPath)) {
-                throw "Output already exists; nothing was overwritten: $outputPath"
+            $stage = [IO.Path]::Combine($dir, ('.encode-{0}.mp4' -f [guid]::NewGuid()))
+            try {
+                Write-Host "Converting animation: $($result.Source)" -ForegroundColor Cyan
+                Convert-AnimatedImage -InputPath $result.Source -OutputPath $stage
+                [IO.File]::Move($stage, $result.OutputPath)
             }
-            $outputCanBeRemoved = $true
-            [void][System.IO.Directory]::CreateDirectory($outputDir)
-            Convert-StaticImage -MagickPath $magickPath -InputPath $filePath -OutputPath $outputPath -TargetFormat $targetFormat
-            Write-Host "$targetFormat created: $outputPath" -ForegroundColor Green
+            finally {
+                if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+            }
         }
-
+        Write-Host "$($result.Format) created: $($result.OutputPath)" -ForegroundColor Green
         $successCount++
     }
     catch {
-        if ($outputCanBeRemoved -and $outputPath) {
-            Remove-FailedOutput -OutputPath $outputPath
-        }
         $failureCount++
-        Write-Host "FAILED: $fileName" -ForegroundColor Red
+        Write-Host "FAILED: $([IO.Path]::GetFileName($result.Source))" -ForegroundColor Red
         Write-Host $_.Exception.Message -ForegroundColor Red
     }
 }

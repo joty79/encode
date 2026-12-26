@@ -4,6 +4,11 @@ All notable changes to the Video Encoding Queue System.
 
 ---
 
+## [2026-12-26] - Queue progress and collision safety
+
+- A batch uses one settings dialog and one encoder session. The queue keeps missing, failed and unstarted inputs, including individual files from partially completed folders.
+- Queue edits and checkpoints preserve concurrent additions. A second runner cannot start while the first is encoding. Confirm clearing the displayed entries by pressing C again.
+
 ## [2026-01-24] - Complete Queue Management Overhaul
 
 ### Added

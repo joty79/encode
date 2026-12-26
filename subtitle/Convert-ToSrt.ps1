@@ -11,57 +11,16 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [string]$Path
+    [string]$Path,
+
+    [ValidateRange(0, 8)][int]$Jobs = 0
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'lib\SubtitleNative.ps1')
+$subtitleLibrary = Join-Path $PSScriptRoot 'lib\SubtitleNative.ps1'
+. $subtitleLibrary
 
-function Convert-SingleFile {
-    param([string]$FilePath, [string]$SeconvPath)
-
-    $resolvedPath = (Resolve-Path -LiteralPath $FilePath).Path
-    if ([string]::Equals([IO.Path]::GetExtension($resolvedPath), '.srt', [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'The source is already an SRT file.'
-    }
-
-    $outputPath = [IO.Path]::ChangeExtension($resolvedPath, '.srt')
-    if (Test-Path -LiteralPath $outputPath) {
-        throw "Output already exists; nothing was overwritten: $outputPath"
-    }
-
-    $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("encode-subtitle-{0}" -f [guid]::NewGuid())
-    [void][IO.Directory]::CreateDirectory($tempRoot)
-    try {
-        $tempOutput = Join-Path $tempRoot ([IO.Path]::GetFileName($outputPath))
-
-        $convertResult = Invoke-SubtitleNative -Exe $SeconvPath -Arguments @(
-            $resolvedPath, 'subrip', "--output-folder:$tempRoot",
-            "--output-filename:$([IO.Path]::GetFileName($tempOutput))", '--quiet'
-        )
-        if ($convertResult.ExitCode -ne 0) {
-            throw "SeConv conversion failed for '$resolvedPath' with exit code $($convertResult.ExitCode). $(Get-SubtitleNativeFailureText $convertResult)"
-        }
-        if (-not (Test-Path -LiteralPath $tempOutput -PathType Leaf) -or
-            (Get-Item -LiteralPath $tempOutput).Length -le 0) {
-            throw "SeConv returned success without creating a non-empty SRT file for '$resolvedPath'."
-        }
-
-        $validation = Invoke-SubtitleNative -Exe $SeconvPath -Arguments @('info', $tempOutput, '--json')
-        if ($validation.ExitCode -ne 0) {
-            throw "SRT validation failed for '$resolvedPath'. $(Get-SubtitleNativeFailureText $validation)"
-        }
-
-        [IO.File]::Move($tempOutput, $outputPath)
-        Write-Host "Converted subtitle: $outputPath" -ForegroundColor Green
-    }
-    finally {
-        if ($tempRoot -and (Test-Path -LiteralPath $tempRoot -PathType Container)) {
-            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
 
 try {
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -74,7 +33,7 @@ try {
     )
 
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        Convert-SingleFile -FilePath $Path -SeconvPath $seconv
+        Convert-SubtitleFile -FilePath $Path -SeconvPath $seconv
     }
     elseif (Test-Path -LiteralPath $Path -PathType Container) {
         $vttFiles = @(Get-ChildItem -LiteralPath $Path -Filter '*.vtt' -File)
@@ -82,13 +41,21 @@ try {
             Write-Host "No .vtt files found in $Path" -ForegroundColor Yellow
             return
         }
-        foreach ($file in $vttFiles) {
-            try {
-                Convert-SingleFile -FilePath $file.FullName -SeconvPath $seconv
-            }
-            catch {
-                Write-Warning $_.Exception.Message
-            }
+        $limit = if ($Jobs) { $Jobs } else { [Math]::Max(1, [Math]::Min(4, [Environment]::ProcessorCount -shr 1)) }
+        $limit = [Math]::Min($vttFiles.Count, $limit)
+        if ($limit -gt 1 -and $PSVersionTable.PSVersion.Major -ge 7) {
+            $results = @($vttFiles | ForEach-Object -Parallel {
+                . $using:subtitleLibrary
+                Invoke-SubtitleConversion -FilePath $_.FullName -SeconvPath $using:seconv
+            } -ThrottleLimit $limit)
+        }
+        else {
+            $results = @(foreach ($file in $vttFiles) {
+                Invoke-SubtitleConversion -FilePath $file.FullName -SeconvPath $seconv
+            })
+        }
+        if ($results.Count -ne $vttFiles.Count -or $results -contains $false) {
+            throw 'One or more subtitle conversions failed. See the warnings above.'
         }
     }
 }

@@ -17,11 +17,17 @@ function Get-AudioCheckFiles([string]$Folder) {
     16 threads): 3 at a time 3.2 s, 8 1.5 s, 12 1.1 s, 16 1.0 s. An HDD keeps 3 (parallel reads
     make its head seek); an unknown drive (network, failed lookup) gets 4.
 #>
-function Get-AudioCheckParallelCount([string]$Folder) {
+function Get-AudioCheckParallelCount([string]$Folder, [int]$FileCount = [int]::MaxValue, [int]$Jobs = 0) {
+    if ($Jobs -gt 0) { return @{ Count = [Math]::Min($Jobs, $FileCount); Drive = 'set by -Jobs' } }
     $ssd = [Math]::Max(2, [Math]::Min(12, [Environment]::ProcessorCount))
+    # Below every drive's ceiling, querying the storage provider cannot
+    # change the decision and can cost more than checking the files.
+    if ($FileCount -le [Math]::Min(3, $ssd)) { return @{ Count = $FileCount; Drive = 'file count' } }
+    $ssd = [Math]::Min($ssd, $FileCount)
+    $fallback = [Math]::Min(4, $FileCount)
     try {
         $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Folder))
-        if ($root -notmatch '^([A-Za-z]):\\$') { return @{ Count = 4; Drive = 'network' } }
+        if ($root -notmatch '^([A-Za-z]):\\$') { return @{ Count = $fallback; Drive = 'network' } }
         $part = Get-Partition -DriveLetter $Matches[1] -ErrorAction Stop
         $disk = Get-PhysicalDisk -ErrorAction Stop | Where-Object DeviceId -eq ([string]$part.DiskNumber) | Select-Object -First 1
         switch ([string]$disk.MediaType) {
@@ -29,7 +35,7 @@ function Get-AudioCheckParallelCount([string]$Folder) {
             'HDD' { return @{ Count = 3; Drive = 'HDD' } }
         }
     } catch { }
-    @{ Count = 4; Drive = 'unknown drive' }
+    @{ Count = $fallback; Drive = 'unknown drive' }
 }
 
 # JSON output with the top-level "streams" list. The old text output also printed the program
@@ -170,12 +176,13 @@ function Invoke-AudioCheckProbe([AllowNull()][string]$Ffprobe, [string]$Path, [i
 $script:AudioCheckLibPath = $PSCommandPath
 
 function Start-AudioCheckScanner([AllowNull()][string]$Ffprobe, [int]$Workers, [int]$TimeoutSeconds = 60) {
+    if ($Workers -lt 1) { return $null }
     $scanner = @{
         Todo = [Collections.Concurrent.ConcurrentQueue[string]]::new()
         Done = [Collections.Concurrent.ConcurrentQueue[object]]::new()
         Track = [Collections.Concurrent.ConcurrentDictionary[int, object]]::new()
         Cancel = [Threading.CancellationTokenSource]::new()
-        Pool = [runspacefactory]::CreateRunspacePool(1, [Math]::Max(1, $Workers))
+        Pool = [runspacefactory]::CreateRunspacePool(1, $Workers)
         Shells = [Collections.Generic.List[object]]::new()
     }
     $scanner.Pool.Open()
@@ -192,7 +199,7 @@ function Start-AudioCheckScanner([AllowNull()][string]$Ffprobe, [int]$Workers, [
             } else { [void]$Token.WaitHandle.WaitOne(20) }
         }
     }
-    for ($i = 0; $i -lt [Math]::Max(1, $Workers); $i++) {
+    for ($i = 0; $i -lt $Workers; $i++) {
         $ps = [powershell]::Create()
         $ps.RunspacePool = $scanner.Pool
         [void]$ps.AddScript($worker).AddArgument($script:AudioCheckLibPath).AddArgument($Ffprobe).AddArgument($TimeoutSeconds).AddArgument($scanner.Todo).AddArgument($scanner.Done).AddArgument($scanner.Track).AddArgument($scanner.Cancel.Token)

@@ -32,14 +32,20 @@ function Resolve-MediaInfoTargets([string[]]$Paths) {
 }
 
 # Runs ffprobe synchronously with a wall-time limit. Returns @{ ExitCode; Stdout; Stderr }.
-function Invoke-MediaInfoProbe([string]$Ffprobe, [string]$Path, [int]$TimeoutSeconds = 60) {
+function Invoke-MediaInfoProbe([string]$Ffprobe, [string]$Path, [int]$TimeoutSeconds = 60, $Scan = $null) {
     $psi = [Diagnostics.ProcessStartInfo]::new($Ffprobe)
     foreach ($a in (Get-MediaInfoProbeArguments $Path)) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
-    $proc = [Diagnostics.Process]::Start($psi)
+    $proc = $null
     try {
+        $proc = [Diagnostics.Process]::Start($psi)
+        if ($Scan) {
+            # A stop may arrive between starting the process and registering it.
+            $Scan.Active[$proc.Id] = $proc
+            if ($Scan.Cancel.IsCancellationRequested) { $proc.Kill($true) }
+        }
         $out = $proc.StandardOutput.ReadToEndAsync(); $err = $proc.StandardError.ReadToEndAsync()
         if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
             $proc.Kill($true)
@@ -47,7 +53,13 @@ function Invoke-MediaInfoProbe([string]$Ffprobe, [string]$Path, [int]$TimeoutSec
         }
         $proc.WaitForExit()
         @{ ExitCode = $proc.ExitCode; Stdout = $out.Result; Stderr = $err.Result.Trim() }
-    } finally { $proc.Dispose() }
+    } finally {
+        if ($proc) {
+            if (-not $proc.HasExited) { try { $proc.Kill($true) } catch { } }
+            if ($Scan) { $gone = $null; [void]$Scan.Active.TryRemove($proc.Id, [ref]$gone) }
+            $proc.Dispose()
+        }
+    }
 }
 
 function ConvertTo-MediaNumber($Value) {
@@ -206,7 +218,7 @@ function ConvertTo-MediaInfo([IO.FileInfo]$File, [int]$ExitCode, [string]$Json, 
     # The setting applies to this call and the converters it calls.
     Set-StrictMode -Off
     $info = [ordered]@{
-        Path = $File.FullName; Name = $File.Name; Folder = $File.DirectoryName; SizeBytes = $File.Length
+        Path = $File.FullName; Name = $File.Name; Folder = $File.DirectoryName; SizeBytes = $(if ($File.Exists) { $File.Length })
         Modified = $File.LastWriteTime; Ok = $false; Error = ''; Warning = ''
         Container = ''; ExtensionMismatch = $false; Duration = $null; Bitrate = $null; Chapters = 0; CoverArt = 0; Attachments = 0
         Video = @(); Audio = @(); Subtitles = @()
@@ -234,9 +246,14 @@ function ConvertTo-MediaInfo([IO.FileInfo]$File, [int]$ExitCode, [string]$Json, 
     [pscustomobject]$info
 }
 
-function Get-MediaInfo([string]$Ffprobe, [IO.FileInfo]$File, [int]$TimeoutSeconds = 60) {
-    $r = Invoke-MediaInfoProbe $Ffprobe $File.FullName $TimeoutSeconds
-    ConvertTo-MediaInfo $File $r.ExitCode $r.Stdout $r.Stderr
+function Get-MediaInfo([string]$Ffprobe, [IO.FileInfo]$File, [int]$TimeoutSeconds = 60, $Scan = $null) {
+    if (-not $Ffprobe) { return ConvertTo-MediaInfo $File -1 '' 'ffprobe was not found on PATH.' }
+    try {
+        $r = Invoke-MediaInfoProbe $Ffprobe $File.FullName $TimeoutSeconds $Scan
+        ConvertTo-MediaInfo $File $r.ExitCode $r.Stdout $r.Stderr
+    } catch {
+        ConvertTo-MediaInfo $File -1 '' $_.Exception.Message
+    }
 }
 
 # ---- formatting (invariant culture: the user's culture prints 1.5 as 1,5) ----------------

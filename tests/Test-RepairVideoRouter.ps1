@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param()
+param(
+    [ValidateRange(1, 10)][int]$PacketComparisons = 1,
+    [ValidateRange(12, 120)][int]$FixtureSeconds = 12
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -26,17 +29,22 @@ function Invoke-RouterTest {
     $processInfo.CreateNoWindow = $true
     $processInfo.RedirectStandardOutput = $true
     $processInfo.RedirectStandardError = $true
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $process = [Diagnostics.Process]::Start($processInfo)
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $stderr = $process.StandardError.ReadToEndAsync()
-    $process.WaitForExit()
+    if (-not $process.WaitForExit(120000)) {
+        if ($PSVersionTable.PSVersion.Major -ge 7) { $process.Kill($true) } else { $process.Kill() }
+        throw 'Timed out waiting for fixture repair.'
+    }
+    $clock.Stop()
     $code = $process.ExitCode
     $lines = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
     $process.Dispose()
     $new = @(Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.FullName -notin $before })
     $report = $null
     if ($new.Count -eq 1) { $report = Get-Content -LiteralPath (Join-Path $new[0].FullName 'report.json') -Raw | ConvertFrom-Json }
-    return [pscustomobject]@{ ExitCode = $code; Text = $lines; Report = $report }
+    return [pscustomobject]@{ ExitCode = $code; Text = $lines; Report = $report; ElapsedMs = $clock.ElapsedMilliseconds; ReportDir = if ($new.Count -eq 1) { $new[0].FullName } }
 }
 
 # Fixture mutation is deliberately separate from the production detector.
@@ -82,8 +90,8 @@ public static class RouterFixtures {
 
 try {
     $healthy = Join-Path $root 'healthy.mp4'
-    & $ffmpeg -v error -n -f lavfi -i 'testsrc2=size=320x180:rate=25:duration=12' `
-        -f lavfi -i 'sine=frequency=700:sample_rate=44100:duration=12' `
+    & $ffmpeg -v error -n -f lavfi -i "testsrc2=size=320x180:rate=25:duration=$FixtureSeconds" `
+        -f lavfi -i "sine=frequency=700:sample_rate=44100:duration=$FixtureSeconds" `
         -c:v libx264 -bf 0 -g 25 -keyint_min 25 -sc_threshold 0 -video_track_timescale 90000 -c:a aac $healthy
     if ($LASTEXITCODE -ne 0) { throw 'Fixture encoding failed.' }
     $healthyHash = (Get-FileHash -LiteralPath $healthy).Hash
@@ -127,7 +135,28 @@ try {
     Assert-That ($noConsent.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $shiftOutput)) 'Automation must explicitly opt into range removal.'
     $bounded = Invoke-RouterTest $shifted $shiftOutput @('-Repair', '-AllowRangeRemoval', '-MaxRemovedSeconds', '0.1')
     Assert-That ($bounded.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $shiftOutput)) 'Removal limit must stop the render.'
-    $shiftRepair = Invoke-RouterTest $shifted $shiftOutput @('-Repair', '-AllowRangeRemoval')
+    Assert-That ($bounded.Report.PlannedRemovedSeconds -gt 0.1 -and -not (Test-Path -LiteralPath (Join-Path $bounded.ReportDir 'candidate.partial'))) 'The backend must reject the plan before staging a candidate.'
+    $measurements = Join-Path $root 'packet-repair-comparison.csv'
+    for ($iteration = 1; $iteration -le $PacketComparisons; $iteration++) {
+        $modes = if ($iteration % 2 -eq 1) { 'legacy', 'single' } else { 'single', 'legacy' }
+        foreach ($mode in $modes) {
+            $options = @('-Repair', '-AllowRangeRemoval')
+            if ($mode -eq 'legacy') { $options += '-LegacyPacketRepair' }
+            $target = if ($iteration -eq 1 -and $mode -eq 'single') { $shiftOutput } else { Join-Path $root "shift-$mode-$iteration.mp4" }
+            $run = Invoke-RouterTest $shifted $target $options
+            Assert-That ($run.ExitCode -eq 0 -and $run.Report.Status -eq 'VerifiedRepair') "$mode shift repair: $($run.Text)"
+            Assert-That ($run.Report.SourceUnchanged -and -not $run.Report.OutputTimeline.NeedsReview) 'Source and candidate timeline checks must pass.'
+            $labels = $run.Report.Steps.Label
+            Assert-That (($labels -contains 'realigned-detection') -eq ($mode -eq 'legacy')) 'Only the legacy path should scan packet damage twice.'
+            Assert-That ($labels -contains 'output-probe' -and $labels -contains 'output-decode') 'The router must verify the candidate in either mode.'
+            $digest = (Get-FileHash -LiteralPath $target).Hash
+            if ($mode -eq 'legacy') { $legacyHash = $digest } else { $singleHash = $digest; $shiftRepair = $run }
+            [pscustomobject]@{ FixtureSeconds = $FixtureSeconds; Iteration = $iteration; Mode = $mode; ElapsedMs = $run.ElapsedMs; Sha256 = $digest } |
+                Export-Csv -LiteralPath $measurements -Append -NoTypeInformation
+            Write-Host "Packet comparison $iteration $mode $($run.ElapsedMs) ms"
+        }
+        Assert-That ($singleHash -eq $legacyHash) 'Router output must remain byte-identical to the separately verified path.'
+    }
     Assert-That ($shiftRepair.ExitCode -eq 0 -and $shiftRepair.Report.Status -eq 'VerifiedRepair') "Shift repair: $($shiftRepair.Text)"
     Assert-That ($shiftRepair.Report.SourceUnchanged -and (Get-FileHash -LiteralPath $shifted).Hash -eq $shiftedHash) 'Shift repair must preserve source.'
     Assert-That ($shiftRepair.Report.PlannedRemovedSeconds -gt 0 -and $shiftRepair.Report.PlannedRemovedSeconds -lt 4) 'Bounded damaged interval should be removed; later content retained.'

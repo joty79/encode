@@ -3,11 +3,12 @@ param([string]$CurrentFolder)
 # ===============================
 # CONFIG
 # ===============================
-$queueDir = "D:\Users\joty79\scripts\encode\Video\queue"
+$queueDir = Join-Path $PSScriptRoot 'queue'
+. (Join-Path $PSScriptRoot 'lib\VideoBatch.ps1')
 $queueFile = Join-Path $queueDir "queue.txt"
 # 🔸 NEW: Error Log
 $errorLog = Join-Path $queueDir "add_errors.log"
-$encoder = "D:\Users\joty79\scripts\encode\Video\video_encode.ps1"
+$encoder = Join-Path $PSScriptRoot 'video_encode.ps1'
 $settings = Join-Path $queueDir "batch_settings.json"
 
 function Set-QueueAfterEncoding {
@@ -17,15 +18,67 @@ function Set-QueueAfterEncoding {
     )
 
     if ($FailedItems.Count -gt 0) {
-        $FailedItems | Set-Content -LiteralPath $QueueFilePath -Encoding UTF8
+        $stage = "$QueueFilePath.$([guid]::NewGuid().ToString('N')).tmp"
+        try {
+            [IO.File]::WriteAllLines($stage, $FailedItems, [Text.UTF8Encoding]::new($true))
+            [IO.File]::Replace($stage, $QueueFilePath, [NullString]::Value)
+        } finally {
+            if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
+        }
         return $false
     }
 
     if (Test-Path -LiteralPath $QueueFilePath) {
-        Remove-Item -LiteralPath $QueueFilePath -Force
+        Remove-Item -LiteralPath $QueueFilePath -Force -ErrorAction Stop
     }
 
     return $true
+}
+
+# Never discard entries appended while a menu was open or while the encoder was working.
+function Get-QueueAdditions {
+    param([string]$QueueFilePath, [string[]]$Expected)
+    $current = @(Get-VideoQueueItems $QueueFilePath -Locked)
+    for ($i = 0; $i -lt $Expected.Count; $i++) {
+        if ($i -ge $current.Count -or $current[$i] -cne $Expected[$i]) {
+            throw 'The queue has changed. Refresh and review it before retrying.'
+        }
+    }
+    for ($i = $Expected.Count; $i -lt $current.Count; $i++) { $current[$i] }
+}
+
+function Remove-VideoQueueItems {
+    param([string]$QueueFilePath, [string[]]$Visible, [string]$Item, [switch]$Clear)
+    $runnerLock = Enter-VideoQueueLock $QueueFilePath -Runner
+    try {
+        $writeLock = Enter-VideoQueueLock $QueueFilePath
+        try {
+            $additions = @(Get-QueueAdditions $QueueFilePath $Visible)
+            $keep = @($Visible | Where-Object { -not $Clear -and $_ -ne $Item })
+            $empty = Set-QueueAfterEncoding -QueueFilePath $QueueFilePath -FailedItems ($keep + $additions)
+            if ($Clear -and $empty) {
+                [IO.File]::Delete((Join-Path (Split-Path -Parent $QueueFilePath) 'batch_settings.json'))
+            }
+            return $empty
+        } finally { $writeLock.Dispose() }
+    } finally { $runnerLock.Dispose() }
+}
+
+function Save-VideoQueueProgress {
+    param([hashtable]$State, [Collections.Generic.HashSet[string]]$Published)
+
+    # Rebuild from the ordered plan, never the order in which workers finished.
+    if ($State.Saved -eq $Published.Count) { return }
+    $pending = @(foreach ($path in $State.Planned) { if (-not $Published.Contains($path)) { $path } })
+    $writeLock = Enter-VideoQueueLock $State.File
+    try {
+        $additions = @(Get-QueueAdditions $State.File $State.Expected)
+        $remaining = $pending + $additions
+        $null = Set-QueueAfterEncoding -QueueFilePath $State.File -FailedItems $remaining
+        $State.Expected = $pending
+        $State.Remaining = $remaining.Count
+        $State.Saved = $Published.Count
+    } finally { $writeLock.Dispose() }
 }
 
 # ===============================
@@ -61,29 +114,19 @@ if (-not (Test-Path -LiteralPath $encoder)) {
 # ===============================
 # MENU LOOP
 # ===============================
+[void][IO.Directory]::CreateDirectory($queueDir)
 while ($true) {
-    # Load queue
-    $items = @()
-    # 🔸 FIX: LiteralPath
-    if (Test-Path -LiteralPath $queueFile) {
-        $items = @(Get-Content -LiteralPath $queueFile -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -ne "" })
-    }
-    
+    $items = @(Get-VideoQueueItems $queueFile)
+
     # Check if current folder is in queue
     $inQueue = $items -contains $CurrentFolder
     
     # 🔸 NEW: Check for Errors
     $hasErrors = Test-Path -LiteralPath $errorLog
 
-    # Validate paths
-    $validItems = @()
-    foreach ($p in $items) {
-        # 🔸 FIX: LiteralPath
-        if (Test-Path -LiteralPath $p) {
-            $validItems += $p
-        }
-    }
-    
+    # Missing entries must be visible and editable. Preflight retains them for retry.
+    $validItems = $items
+
     # Display
     Clear-Host
     Write-Host ""
@@ -114,6 +157,7 @@ while ($true) {
             Write-Host ("{0}) " -f $i) -ForegroundColor Gray -NoNewline
             Write-Host $basename -ForegroundColor Cyan -NoNewline
             Write-Host "  [$parent]" -ForegroundColor DarkGray
+            if (-not (Test-Path -LiteralPath $p)) { Write-Host "     Missing path" -ForegroundColor Yellow }
             $i++
         }
     }
@@ -162,36 +206,30 @@ while ($true) {
         break
     }
     elseif ($key.Key -eq [ConsoleKey]::Add -and -not $inQueue) {
-        # Add current folder
-        if (-not (Test-Path -LiteralPath $queueDir)) {
-            New-Item -ItemType Directory -Path $queueDir | Out-Null
-        }
-        Add-Content -LiteralPath $queueFile -Value $CurrentFolder -Encoding UTF8
-        # Loop continues
+        & (Join-Path $PSScriptRoot 'add_to_queue.ps1') -TargetPath $CurrentFolder
     }
     elseif ($key.Key -eq [ConsoleKey]::Subtract -and $inQueue) {
-        # Remove current folder
-        $items = $items | Where-Object { $_ -ne $CurrentFolder }
-        if ($items.Count -eq 0) {
-            if (Test-Path -LiteralPath $queueFile) {
-                Remove-Item -LiteralPath $queueFile -Force
-            }
+        try {
+            $null = Remove-VideoQueueItems -QueueFilePath $queueFile -Visible $items -Item $CurrentFolder
+        } catch {
+            Write-Host $_.Exception.Message -ForegroundColor Red
+            Read-Host 'Press ENTER to refresh'
         }
-        else {
-            $items | Set-Content -LiteralPath $queueFile -Encoding UTF8
-        }
-        # Loop continues
     }
     elseif ($key.Key -eq [ConsoleKey]::Escape) {
         # Exit without clearing
         exit
     }
     elseif ($key.KeyChar -in 'c', 'C') {
-        # Clear queue (but stay in menu)
-        if (Test-Path -LiteralPath $queueFile) { Remove-Item -LiteralPath $queueFile -Force }
-        if (Test-Path -LiteralPath $settings) { Remove-Item -LiteralPath $settings -Force }
-        if (Test-Path -LiteralPath $errorLog) { Remove-Item -LiteralPath $errorLog -Force }
-        # Loop continues - menu refreshes with empty queue
+        Write-Host 'Press C again to clear the displayed queue. Any other key cancels.' -ForegroundColor Yellow
+        if ([Console]::ReadKey($true).Key -eq [ConsoleKey]::C) {
+            try {
+                $null = Remove-VideoQueueItems -QueueFilePath $queueFile -Visible $items -Clear
+            } catch {
+                Write-Host $_.Exception.Message -ForegroundColor Red
+                Read-Host 'Press ENTER to refresh'
+            }
+        }
     }
     # 🔸 NEW: Log Viewer Logic
     elseif ($key.KeyChar -in 'l', 'L' -and $hasErrors) {
@@ -212,14 +250,7 @@ while ($true) {
     elseif ($key.KeyChar -in 'e', 'E' -and $validItems.Count -gt 0) {
         # Edit Mode - Remove items by number
         while ($true) {
-            # Reload items
-            if (Test-Path -LiteralPath $queueFile) {
-                $items = @(Get-Content -LiteralPath $queueFile -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -ne "" })
-            }
-            else {
-                break  # No items left, exit edit mode
-            }
-            
+            $items = @(Get-VideoQueueItems $queueFile)
             if ($items.Count -eq 0) {
                 break
             }
@@ -273,20 +304,21 @@ while ($true) {
                         if ($num -ge 1 -and $num -le $items.Count) {
                             # Remove item
                             $removedItem = $items[$num - 1]
-                            $items = $items | Where-Object { $_ -ne $removedItem }
-                            
-                            if ($items.Count -eq 0) {
-                                Remove-Item -LiteralPath $queueFile -Force
+                            try {
+                                $empty = Remove-VideoQueueItems -QueueFilePath $queueFile -Visible $items -Item $removedItem
+                            } catch {
+                                Write-Host $_.Exception.Message -ForegroundColor Red
+                                Read-Host 'Press ENTER to refresh'
+                                break
+                            }
+                            if ($empty) {
                                 Write-Host ""
                                 Write-Host "Queue is now empty." -ForegroundColor Green
                                 Start-Sleep -Milliseconds 800
                                 $shouldExitEditMode = $true
                                 break
                             }
-                            else {
-                                $items | Set-Content -LiteralPath $queueFile -Encoding UTF8
-                            }
-                            
+
                             # Show confirmation
                             Write-Host "Removed: " -ForegroundColor Yellow -NoNewline
                             Write-Host (Split-Path $removedItem -Leaf) -ForegroundColor Red
@@ -334,112 +366,46 @@ while ($true) {
 }
 
 # ===============================
-# NORMALIZE & VALIDATE PATHS
+# Preflight the entire queue before even the first output. One runner owns the settings and
+# the queue. Workers report only successfully published files, including partial folder success.
 # ===============================
-$validItems = @()
-foreach ($p in $items) {
-    # 🔸 FIX: LiteralPath
-    if (Test-Path -LiteralPath $p) {
-        $validItems += $p
+$completed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$queueState = $null
+$runner = $null
+try {
+    # While the runner owns the batch, additions can still take the short queue lock.
+    $runner = Enter-VideoQueueLock $queueFile -Runner
+    $writeLock = Enter-VideoQueueLock $queueFile
+    try { $null = Get-QueueAdditions $queueFile $items } finally { $writeLock.Dispose() }
+
+    $plan = Get-VideoBatch -Paths $items
+    if (-not $plan.Files.Count) { throw 'No readable video files in the queue.' }
+    $queueState = @{
+        File = $queueFile
+        Planned = $plan.Entries
+        Expected = $items
+        Remaining = $items.Count
+        Saved = 0
     }
-    else {
-        Write-Host "Skipping missing path:" -ForegroundColor Yellow
-        Write-Host $p
-    }
-}
-
-if (-not $validItems) {
-    Write-Host "No valid paths in queue. Aborting." -ForegroundColor Red
-    Remove-Item -LiteralPath $queueFile -Force
-    exit 1
-}
-
-# ===============================
-# BATCH HEADER
-# ===============================
-
-Write-Host ""
-Write-Host "=== Batch encoding started ===" -ForegroundColor Cyan
-Start-Sleep -Milliseconds 1000
-
-# ===============================
-# STEP 1: SETTINGS SELECTION (UI ONCE)
-# ===============================
-$firstItem = $validItems[0]
-
-Write-Host "Using first item to select settings:" -ForegroundColor Gray
-Write-Host "  $firstItem" -ForegroundColor Green
-Write-Host ""
-
-# Delete old settings to avoid stale reuse
-if (Test-Path -LiteralPath $settings) {
-    Remove-Item -LiteralPath $settings -Force
-}
-
-# Run encoder WITH UI (no -Batch)
-$env:RUN_FROM_QUEUE = "1"
-# 🔸 FIX: Quotes around paths in execution call usually handled by pwsh parsing, 
-# but LiteralPath logic is inside the called script.
-& pwsh -NoProfile -ExecutionPolicy Bypass -File $encoder $firstItem
-$firstEncoderExitCode = $LASTEXITCODE
-
-# Verify settings were created
-if (-not (Test-Path -LiteralPath $settings)) {
-    Write-Host ""
-    Write-Host "Batch settings were not saved. Aborting queue." -ForegroundColor Red
-    exit 1
-}
-
-# ===============================
-# STEP 2: ENCODING QUEUE
-# ===============================
-Write-Host ""
-Write-Host "=== Encoding queue ===" -ForegroundColor Cyan
-
-$failedItems = @()
-
-if ($firstEncoderExitCode -ne 0) {
-    $failedItems += $firstItem
-    Write-Host "First queue item failed with encoder exit code $firstEncoderExitCode." -ForegroundColor Red
-}
-
-for ($i = 1; $i -lt $validItems.Count; $i++) {
-    $path = $validItems[$i]
-
-    Write-Host ""
-    Write-Host "[$($i + 1) / $($validItems.Count)] $path" -ForegroundColor Green
-    Write-Host "Encoding..." -ForegroundColor Gray
-
-    & pwsh -NoProfile -ExecutionPolicy Bypass -File $encoder $path -Batch
+    $checkpoint = { param($Published) Save-VideoQueueProgress $queueState $Published }
+    & $encoder -QueuePlan $plan -Completed $completed -Checkpoint $checkpoint
     $encoderExitCode = $LASTEXITCODE
-
-    if ($encoderExitCode -ne 0) {
-        $failedItems += $path
-        Write-Host "Failed with encoder exit code $encoderExitCode. Retaining this queue item." -ForegroundColor Red
-    }
-    else {
-        Write-Host "Done." -ForegroundColor DarkGreen
-    }
+    if (-not $completed.Count) { throw 'Encoding stopped before any output was published.' }
+    Save-VideoQueueProgress $queueState $completed
+    if ($encoderExitCode -ne 0 -and -not $queueState.Expected.Count) { throw 'Could not confirm all encodes.' }
+    if (Test-Path -LiteralPath $settings) { Remove-Item -LiteralPath $settings -Force }
+} catch {
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    Write-Host 'Check the queue before retrying.' -ForegroundColor Yellow
+    $encoderExitCode = 1
+} finally {
+    if ($runner) { $runner.Dispose() }
 }
-
-# ===============================
-# CLEANUP
-# ===============================
-if (Test-Path -LiteralPath $settings) { Remove-Item -LiteralPath $settings -Force }
-
-$queueSucceeded = Set-QueueAfterEncoding -QueueFilePath $queueFile -FailedItems $failedItems
-
-if (-not $queueSucceeded) {
-    Write-Host ""
-    Write-Host "=== Queue completed with $($failedItems.Count) failure(s) ===" -ForegroundColor Red
-    Write-Host "Failed queue entries were retained for retry." -ForegroundColor Yellow
-    Read-Host "Press ENTER to close"
-    exit 1
+if ($encoderExitCode -eq 0 -and $queueState.Remaining -eq 0) {
+    Write-Host 'All encodes completed. Queue cleared.' -ForegroundColor Green
+} elseif ($queueState -and $queueState.Saved) {
+    Write-Host "$($queueState.Expected.Count) unfinished. $($queueState.Remaining) entries retained, including any new items." -ForegroundColor Yellow
 }
-
-if (Test-Path -LiteralPath $errorLog) { Remove-Item -LiteralPath $errorLog -Force }
-
-Write-Host ""
-Write-Host "=== All queue encodes completed ===" -ForegroundColor Green
-Write-Host "Queue cleared." -ForegroundColor Gray
-Read-Host "Press ENTER to close"
+Read-Host 'Press ENTER to close'
+if ($encoderExitCode -ne 0 -or $queueState.Expected.Count) { exit 1 }
+exit 0

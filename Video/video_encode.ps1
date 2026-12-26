@@ -1,7 +1,17 @@
 param (
     [string]$TargetPath = (Get-Location),
-    [switch]$Batch
+    [switch]$Batch,
+    [ValidateSet('CPU', 'NVDEC')][string]$Decode = 'NVDEC',
+    [ValidateRange(1,2)][int]$Jobs = 1,
+    # Queue manager hands over the exact snapshot it has preflighted.
+    [Parameter(DontShow)][object]$QueuePlan,
+    [Parameter(DontShow)][Collections.Generic.HashSet[string]]$Completed,
+    [Parameter(DontShow)][scriptblock]$Checkpoint
 )
+
+. (Join-Path $PSScriptRoot 'lib\VideoBatch.ps1')
+$renderLibrary = Join-Path $PSScriptRoot 'lib\VideoRender.ps1'
+. $renderLibrary
 
 # ===============================
 # DEFAULTS
@@ -176,30 +186,8 @@ Prefetch(14)
     return $avs
 }
 
-# === [NEW] AUDIO SYNC ANALYSIS FUNCTION ===
 function Get-AudioSyncAnalysis {
-    param([string]$InputPath)
-
-    # Run FFprobe for Video & Audio Streams (JSON)
-    $ffprobeArgs = @(
-        "-v", "error",
-        "-show_entries", "stream=codec_type,codec_name,start_time,duration,sample_rate",
-        "-show_entries", "format=duration",
-        "-of", "json",
-        $InputPath
-    )
-    
-    try {
-        $ffprobeOutput = & ffprobe @ffprobeArgs
-        $ffprobeExitCode = $LASTEXITCODE
-        if ($ffprobeExitCode -ne 0) {
-            return @{ Text = "Error reading stream info (ffprobe exit $ffprobeExitCode)"; IsRisky = $false }
-        }
-
-        $jsonObj = ($ffprobeOutput -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
-    } catch {
-        return @{ Text = "Error reading stream info"; IsRisky = $false }
-    }
+    param([Parameter(Mandatory)]$JsonObj)
 
     # 1. Find Video & Audio Streams
     $vStream = $jsonObj.streams | Where-Object { $_.codec_type -eq 'video' } | Select-Object -First 1
@@ -210,7 +198,7 @@ function Get-AudioSyncAnalysis {
     }
 
     # 2. Extract Data
-    $codec  = $aStream.codec_name.ToUpper()
+    $codec  = ([string]$aStream.codec_name).ToUpperInvariant()
     $hz     = $aStream.sample_rate
     
     $vStart = if ($vStream.start_time) { [double]$vStream.start_time } else { 0.0 }
@@ -301,61 +289,42 @@ function Read-LineOrEsc {
 function Get-VideoInfo {
     param([string]$InputPath)
 
-    $info = & ffprobe -v error `
-        -select_streams v:0 `
-        -show_entries stream=width,height,r_frame_rate,sample_aspect_ratio,display_aspect_ratio `
-        -of default=nw=1 "$InputPath"
+    $entries = 'stream=codec_type,codec_name,start_time,duration,sample_rate,width,height,r_frame_rate,sample_aspect_ratio,display_aspect_ratio,pix_fmt,field_order:stream_side_data=rotation'
+    $raw = & ffprobe -v error -show_entries $entries -show_entries format=duration,bit_rate -of json $InputPath
     $ffprobeExitCode = $LASTEXITCODE
-
     if ($ffprobeExitCode -ne 0) {
+        return @{ Succeeded = $false; ExitCode = $ffprobeExitCode; Error = "ffprobe failed with exit code $ffprobeExitCode." }
+    }
+    try {
+        $json = ($raw -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+        $stream = $json.streams | Where-Object codec_type -eq video | Select-Object -First 1
+        if (-not $stream) { throw 'No video stream' }
+        # Optional ffprobe properties (including side data) may be absent entirely.
+        $v = @{}
+        foreach ($p in $stream.PSObject.Properties) { $v[$p.Name] = $p.Value }
+        $format = @{}
+        foreach ($p in $json.format.PSObject.Properties) { $format[$p.Name] = $p.Value }
+        if ([int]$v.width -le 0 -or [int]$v.height -le 0 -or $v.r_frame_rate -notmatch '^([1-9]\d*)/([1-9]\d*)$') {
+            throw 'Invalid dimensions or frame rate'
+        }
+        $fps = [double]$Matches[1] / [double]$Matches[2]
         return @{
-            Succeeded = $false
-            ExitCode  = $ffprobeExitCode
-            Error     = 'ffprobe could not read the first video stream.'
+            Succeeded = $true
+            ExitCode = 0
+            Probe = $json
+            Width = [int]$v.width
+            Height = [int]$v.height
+            FPS = [math]::Round($fps, 2)
+            FrameRate = $fps
+            SAR = if ($v['sample_aspect_ratio']) { $v.sample_aspect_ratio } else { 'N/A' }
+            DAR = if ($v['display_aspect_ratio']) { $v.display_aspect_ratio } else { 'N/A' }
+            Bitrate = [double]$format['bit_rate']
+            Duration = [math]::Max(0.0, [double]$format['duration'])
+            CudaCompatible = ($v['codec_name'] -eq 'h264' -and $v['pix_fmt'] -eq 'yuv420p' -and
+                $v['field_order'] -eq 'progressive' -and -not ($v['side_data_list'] | Where-Object rotation -ne 0))
         }
-    }
-
-    $metadata = @{}
-    foreach ($line in @($info)) {
-        $parts = $line -split '=', 2
-        if ($parts.Count -eq 2) {
-            $metadata[$parts[0]] = $parts[1]
-        }
-    }
-
-    $width = 0
-    $height = 0
-    $fpsNumerator = 0.0
-    $fpsDenominator = 0.0
-    $fpsParts = @($metadata['r_frame_rate'] -split '/', 2)
-
-    $metadataIsValid =
-        [int]::TryParse($metadata['width'], [ref]$width) -and
-        [int]::TryParse($metadata['height'], [ref]$height) -and
-        $fpsParts.Count -eq 2 -and
-        [double]::TryParse($fpsParts[0], [ref]$fpsNumerator) -and
-        [double]::TryParse($fpsParts[1], [ref]$fpsDenominator) -and
-        $width -gt 0 -and
-        $height -gt 0 -and
-        $fpsDenominator -ne 0
-
-    if (-not $metadataIsValid) {
-        return @{
-            Succeeded = $false
-            ExitCode  = 0
-            Error     = 'ffprobe returned incomplete or invalid video metadata.'
-        }
-    }
-
-    return @{
-        Succeeded = $true
-        ExitCode  = 0
-        Error     = $null
-        Width     = $width
-        Height    = $height
-        FPS       = [math]::Round(($fpsNumerator / $fpsDenominator), 2)
-        SAR       = if ($metadata.ContainsKey('sample_aspect_ratio')) { $metadata['sample_aspect_ratio'] } else { 'N/A' }
-        DAR       = if ($metadata.ContainsKey('display_aspect_ratio')) { $metadata['display_aspect_ratio'] } else { 'N/A' }
+    } catch {
+        return @{ Succeeded = $false; ExitCode = 0; Error = 'ffprobe returned incomplete or invalid video metadata.' }
     }
 }
 
@@ -430,68 +399,6 @@ function Show-LimitWidthMenu {
     }
 }
 
-function Invoke-FFmpegWithProgress {
-    param(
-        [Parameter(Mandatory)][string[]]$FFmpegArgs,
-        [Parameter(Mandatory)][double]$TotalSec
-    )
-
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-
-    $lastPercent = -1
-    $speed = "?"
-    $percent = 0
-
-    & ffmpeg @FFmpegArgs 2>&1 | ForEach-Object {
-
-        $line = $_.ToString().Trim()
-
-        if ($line -match '^out_time_ms=(\d+)$') {
-            $outSec = [double]$matches[1] / 1000000.0
-            if ($TotalSec -gt 0) {
-                $percent = [math]::Min(100, [math]::Floor(($outSec / $TotalSec) * 100))
-            }
-        }
-        elseif ($line -match '^speed=([\d\.]+)x$') {
-            $speed = $matches[1]
-        }
-        elseif ($line -eq 'progress=continue') {
-
-            if ($percent -ne $lastPercent) {
-                $elapsed = [TimeSpan]::FromMilliseconds($sw.ElapsedMilliseconds).ToString("hh\:mm\:ss")
-                Write-Host "`rProgress: " -NoNewline -ForegroundColor White
-                Write-Host "$percent%" -NoNewline -ForegroundColor Cyan
-                Write-Host " | speed " -NoNewline -ForegroundColor White
-                Write-Host "$speed"x"" -NoNewline -ForegroundColor Cyan
-                Write-Host " | elapsed " -NoNewline -ForegroundColor White
-                Write-Host "$elapsed   " -NoNewline -ForegroundColor Cyan
-
-                $lastPercent = $percent
-            }
-        }
-        elseif ($line -eq 'progress=end') {
-            $elapsed = [TimeSpan]::FromMilliseconds($sw.ElapsedMilliseconds).ToString("hh\:mm\:ss")
-            Write-Host "`rProgress: " -NoNewline -ForegroundColor White
-            Write-Host "100%" -NoNewline -ForegroundColor Green
-            Write-Host " | speed " -NoNewline -ForegroundColor White
-            Write-Host "$speed"x"" -NoNewline -ForegroundColor Green
-            Write-Host " | elapsed= " -NoNewline -ForegroundColor White
-            Write-Host "$elapsed    " -ForegroundColor Green
-
-        }
-
-        # Αν θες να βλέπεις ffmpeg errors, άφησέ το έτσι (δεν τυπώνει τίποτα από μόνο του).
-        # Οι γραμμές progress είναι αυτές που μας νοιάζουν.
-    }
-    $ffmpegExitCode = $LASTEXITCODE
-
-    $sw.Stop()
-    return $ffmpegExitCode
-}
-
-
-# === UI helpers + Video info + Resize helpers (END) ===
-
 $nvencAvailable = Test-H264NvencAvailable
 
 function Get-ActiveEncoder {
@@ -534,55 +441,32 @@ function Get-QualityValue {
 # ===============================
 # FILE COLLECTION
 # ===============================
-$extensions = "*.mp4", "*.mkv", "*.avi", "*.mov", "*.wmv", "*.mpg", "*.mpeg", "*.vob", "*.ts"
-
-# 🔸 FIX: LiteralPath
-if (Test-Path -LiteralPath $TargetPath -PathType Leaf) {
-    $files = @((Get-Item -LiteralPath $TargetPath))
-    Set-Location -LiteralPath (Split-Path $TargetPath)
-}
-else {
-    Set-Location -LiteralPath $TargetPath
-    $files = foreach ($e in $extensions) { Get-ChildItem $e -ErrorAction SilentlyContinue }
-}
-
-if (-not $files) {
-    Write-Host "No video files found." -ForegroundColor Yellow
-    exit
-}
-
-# ===============================
-# INFO + DEFAULTS SCREEN + SETTINGS
-# ===============================
-$first = $files[0].FullName
-$vi = Get-VideoInfo $first
-
-if (-not $vi.Succeeded) {
-    if ($vi.ExitCode -ne 0) {
-        Write-Host "FFprobe video analysis failed with exit code $($vi.ExitCode)." -ForegroundColor Red
-    }
-    else {
-        Write-Host $vi.Error -ForegroundColor Red
-    }
+try {
+    $plan = if ($QueuePlan) { $QueuePlan } else { Get-VideoBatch -Paths @($TargetPath) }
+} catch {
+    Write-Host $_.Exception.Message -ForegroundColor Red
     exit 1
 }
+$files = $plan.Files
+if (-not $files.Count) { exit 1 }
+if ($null -eq $Completed) { $Completed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
 
-$interlaceInfo = Get-InterlaceInfo $first
-
-if (-not $interlaceInfo.Succeeded) {
-    Write-Host "FFmpeg interlace analysis failed with exit code $($interlaceInfo.ExitCode)." -ForegroundColor Red
-    exit 1
-}
-
-# Avg bitrate for input (for UI only)
-$firstBr = ffprobe -v error -show_entries format=bit_rate `
-    -of default=nw=1:nk=1 "$first"
-
-if (-not $firstBr) {
-    $firstAvgMbps = "N/A"
-}
-else {
-    $firstAvgMbps = [math]::Round(($firstBr / 1MB), 2)
+# The queue can start with an unreadable file. Leave it pending and preview the first usable one.
+$previewIndex = 0
+if (-not $Batch) {
+    for (; $previewIndex -lt $files.Count; $previewIndex++) {
+        $first = $files[$previewIndex].FullName
+        $vi = Get-VideoInfo $first
+        if (-not $vi.Succeeded) {
+            Write-Host "$first  $($vi.Error)" -ForegroundColor Red
+            continue
+        }
+        $interlaceInfo = Get-InterlaceInfo $first
+        if ($interlaceInfo.Succeeded) { break }
+        Write-Host "$first  FFmpeg idet failed with exit code $($interlaceInfo.ExitCode)." -ForegroundColor Red
+    }
+    if ($previewIndex -eq $files.Count) { exit 1 }
+    $firstAvgMbps = if ($vi.Bitrate) { [math]::Round($vi.Bitrate / 1MB, 2) } else { 'N/A' }
 }
 
 function Get-ResizeDisplay {
@@ -594,13 +478,14 @@ function Print-IntroScreen {
     Write-Host ""
     Write-Host "Input file information:" -ForegroundColor Cyan
     Write-Host "-----------------------"
+    Write-LabelValue "File: " "$first"
     Write-LabelValue "Resolution: " "$($vi.Width)x$($vi.Height)"
     Write-LabelValue "Frame rate: " "$($vi.FPS) fps"
     Write-LabelValue "Interlaced: " "$($interlaceInfo.Interlaced)"
     Write-LabelValue "Avg bitrate: " "$firstAvgMbps Mbps"
 
     # === [NEW] AUDIO SYNC DISPLAY IN MENU ===
-    $aCheckMenu = Get-AudioSyncAnalysis -InputPath $first
+    $aCheckMenu = Get-AudioSyncAnalysis -JsonObj $vi.Probe
     
     Write-Host "Audio Status: " -NoNewline
     if ($aCheckMenu.IsRisky) {
@@ -614,6 +499,7 @@ function Print-IntroScreen {
     Write-Host "Default encoding settings:" -ForegroundColor Cyan
     Write-Host "--------------------------"
     Write-LabelValue "Encoder: " "$(Get-EncoderSelectionDisplay)"
+    Write-LabelValue "Decode / NVENC jobs: " "$Decode / $Jobs"
     Write-LabelValue "$(Get-QualityLabel): " "$(Get-QualityValue)"
     Write-LabelValue "Resize: " "Keep original resolution"
     Write-LabelValue "Keyframe (GOP): " "$defaultGOPSeconds second (approx)"
@@ -695,10 +581,12 @@ function Show-SettingsMenu {
         Write-Host "4) " -NoNewline
         Write-Host "Encoder: " -NoNewline
         Write-Host "$(Get-EncoderSelectionDisplay)" -ForegroundColor Green
+        Write-Host "5) Decode: $Decode (NVDEC for compatible H.264, automatic CPU fallback)"
+        Write-Host "6) NVENC jobs: $Jobs (filtered video and QTGMC stay serial)"
 
         Write-Host ""
         Write-Host "Press " -ForegroundColor DarkGray -NoNewline
-        Write-Host "1/2/3/4" -NoNewline
+        Write-Host "1/2/3/4/5/6" -NoNewline
         Write-Host " to edit. " -ForegroundColor DarkGray -NoNewline
         Write-Host "ENTER" -ForegroundColor Green -NoNewline
         Write-Host " to continue. " -ForegroundColor DarkGray
@@ -790,9 +678,9 @@ function Show-SettingsMenu {
                     }
                 }
             }
-            '4' {
-                Show-EncoderMenu
-            }
+            '4' { Show-EncoderMenu }
+            '5' { $script:Decode = if ($Decode -eq 'CPU') { 'NVDEC' } else { 'CPU' } }
+            '6' { $script:Jobs = 3 - $Jobs }
         }
     }
 }
@@ -823,13 +711,18 @@ if (-not $Batch) {
         QP                = $nvencQP
         ResizeWidth       = $resizeWidth
         GOP               = $gopSeconds
+        Decode            = $Decode
+        Jobs              = $Jobs
     }
-    $settings | ConvertTo-Json | Set-Content $batchSettingsFile -Encoding UTF8
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $batchSettingsFile))
+    $settings | ConvertTo-Json | Set-Content -LiteralPath $batchSettingsFile -Encoding UTF8 -ErrorAction Stop
 }
 else {
     # LOAD SETTINGS FOR BATCH
-    if (Test-Path $batchSettingsFile) {
-        $s = Get-Content $batchSettingsFile | ConvertFrom-Json
+    if (Test-Path -LiteralPath $batchSettingsFile) {
+        $s = Get-Content -LiteralPath $batchSettingsFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if (-not $PSBoundParameters.ContainsKey('Decode') -and $s.Decode -in 'CPU', 'NVDEC') { $Decode = $s.Decode }
+        if (-not $PSBoundParameters.ContainsKey('Jobs') -and $s.Jobs -in 1, 2) { $Jobs = $s.Jobs }
 
         if ($s.PSObject.Properties.Name -contains "EncoderPreference" -and
             @("auto", "nvenc", "x264") -contains $s.EncoderPreference) {
@@ -860,37 +753,27 @@ if ($encoderPreference -eq "nvenc" -and -not $nvencAvailable) {
 
 
 # ===============================
-# OUTPUT FOLDER
+# Build a fresh plan per file. Reuse preview data only for the same unchanged input.
 # ===============================
-$outDir = Join-Path (Get-Location) "encoded"
-# 🔸 FIX: LiteralPath
-if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
-
-# ===============================
-# PROCESS
-# ===============================
-$i = 0
-$encodeFailureCount = 0
-foreach ($f in $files) {
-    $i++
-    $input = $f.FullName
-    $output = Join-Path $outDir ($f.BaseName + ".mp4")
-
-    Write-Host ""
-    Write-Host "[$i / $($files.Count)] Encoding: $($f.Name)" -ForegroundColor Cyan
-
-    # bitrate cap
-    $br = ffprobe -v error -show_entries format=bit_rate `
-        -of default=nw=1:nk=1 "$input"
-    $mbps = [math]::Max(2, [math]::Floor($br / 1MB))
-    
-    
-    # Average Bitrate
-    $avgMbps = [math]::Round(($br / 1MB), 2)
-
+function New-VideoPlan {
+    param($File, $Preview, $Detection)
+    $f = Get-Item -LiteralPath $File.FullName -ErrorAction Stop
+    $sourcePath = $f.FullName
+    if (-not $Preview -or $File.Length -ne $f.Length -or $File.LastWriteTimeUtc -ne $f.LastWriteTimeUtc) {
+        $Preview = Get-VideoInfo $sourcePath
+        $Detection = $null
+    }
+    if (-not $Preview.Succeeded) { throw $Preview.Error }
+    $vi = $Preview
+    $legacy = $f.Extension -in '.mpg', '.mpeg', '.vob'
+    if ($legacy -and -not $Detection) { $Detection = Get-InterlaceInfo $sourcePath }
+    if ($Detection -and -not $Detection.Succeeded) { throw "FFmpeg idet failed with exit code $($Detection.ExitCode)." }
+    $interlace = if ($Detection) { $Detection.Interlaced } else { 'not scanned' }
+    $mbps = [math]::Max(2.0, [math]::Floor($vi.Bitrate / 1MB))
+    $avgMbps = if ($vi.Bitrate) { [math]::Round($vi.Bitrate / 1MB, 2) } else { 'N/A' }
     Write-Host (
         "Input: {0}x{1} @ {2} fps | Interlaced: {3} | Avg: {4} Mbps" -f `
-            $vi.Width, $vi.Height, $vi.FPS, $interlaceInfo.Interlaced, $avgMbps
+            $vi.Width, $vi.Height, $vi.FPS, $interlace, $avgMbps
     ) -ForegroundColor DarkGray -NoNewline
 
     if ($activeEncoder -eq "nvenc") {
@@ -901,7 +784,7 @@ foreach ($f in $files) {
     }
 
     # === [NEW] AUDIO SYNC DISPLAY IN LOOP ===
-    $aCheck = Get-AudioSyncAnalysis -InputPath $input
+    $aCheck = Get-AudioSyncAnalysis -JsonObj $vi.Probe
     Write-Host "Audio Check: " -NoNewline -ForegroundColor DarkGray
     if ($aCheck.IsRisky) {
         Write-Host $aCheck.Text -ForegroundColor Yellow
@@ -911,7 +794,7 @@ foreach ($f in $files) {
     # ========================================
 
     # GOP (seconds -> frames, approximate)
-    $gopFrames = [math]::Max(1, [math]::Round($gopSeconds * $vi.FPS))
+    $gopFrames = [math]::Max(1, [math]::Round($gopSeconds * $vi.FrameRate))
     $videoEncoderArgs = Get-VideoEncoderArguments `
         -Encoder $activeEncoder `
         -NvencQP $nvencQP `
@@ -967,166 +850,66 @@ foreach ($f in $files) {
         $vfArgs = @("-vf", "scale=${resizeWidth}:-2")
     }
 
-
-
-    $useQTGMC = $false
+    $compatible = $activeEncoder -eq 'nvenc' -and $vi.CudaCompatible -and -not $legacy -and -not $vfArgs.Count
     $avs = $null
-
-    if ($f.Extension -in ".mpg", ".mpeg", ".vob") {
-        Write-Host "Checking interlacing (idet)..." -ForegroundColor DarkGray
-        $info = Get-InterlaceInfo $input
-
-        if (-not $info.Succeeded) {
-            Write-Host "ERROR: FFmpeg interlace analysis failed with exit code $($info.ExitCode)." -ForegroundColor Red
-            $encodeFailureCount++
-            continue
-        }
-
-        if ($info.Interlaced) {
-            Write-Host "✔ Needs deinterlacing ($($info.Field)) – using QTGMC" -ForegroundColor Green
-            $useQTGMC = $true
-            $avs = New-QTGMCAvs $input $info.Field
-        }
-        else {
-            Write-Host "Progressive video – no deinterlacing needed" -ForegroundColor Gray
-        }
+    if ($legacy -and $Detection.Interlaced) {
+        Write-Host "Deinterlacing $($Detection.Field) with QTGMC" -ForegroundColor Green
+        $avs = New-QTGMCAvs $sourcePath $Detection.Field
     }
-    
-    $durationSec = [double](ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$input")
-    if (-not $durationSec -or $durationSec -le 0) { $durationSec = 0 }
-
-    # Remove an older output before starting so it can never be mistaken for this attempt's result.
-    if (Test-Path -LiteralPath $output) {
-        try {
-            Remove-Item -LiteralPath $output -Force -ErrorAction Stop
-        }
-        catch {
-            Write-Host "ERROR: Existing output could not be replaced: $output" -ForegroundColor Red
-            $encodeFailureCount++
-            if ($avs -and (Test-Path -LiteralPath $avs)) { Remove-Item -LiteralPath $avs -Force }
-            continue
-        }
+    [pscustomobject]@{
+        File = $f
+        Duration = $vi.Duration
+        Filters = $vfArgs
+        EncoderArgs = $videoEncoderArgs
+        Avs = $avs
+        Nvdec = $compatible -and $Decode -eq 'NVDEC'
+        Parallel = $compatible -and $Jobs -eq 2 -and $PSVersionTable.PSVersion.Major -ge 7
     }
-
-    if ($useQTGMC) {
-
-        $ffArgs = @(
-            "-y",
-            "-loglevel", "error",
-            "-progress", "pipe:1",
-            "-nostats",
-            "-i", $avs,
-            "-i", $input,
-            "-map", "0:v:0",
-            "-map", "1:a:0?",
-            "-avoid_negative_ts", "make_zero"
-        ) + $vfArgs + $videoEncoderArgs + @(
-            "-c:a", "aac", "-b:a", "160k",
-            "-shortest",
-            "$output"
-        )
-
-        $ffmpegExitCode = Invoke-FFmpegWithProgress -FFmpegArgs $ffArgs -TotalSec $durationSec
-    }
-
-    else {
-
-        $ffArgs = @(
-            "-y",
-            "-loglevel", "error",
-            "-progress", "pipe:1",
-            "-nostats",
-            "-i", $input,
-            "-map", "0:v:0",
-            "-map", "0:a:0?",
-            "-avoid_negative_ts", "make_zero"
-        ) + $vfArgs + $videoEncoderArgs + @(
-            "-c:a", "aac", "-b:a", "160k",
-            "$output"
-        )
-
-        $ffmpegExitCode = Invoke-FFmpegWithProgress -FFmpegArgs $ffArgs -TotalSec $durationSec
-    }
-
-    if ($ffmpegExitCode -ne 0) {
-        Write-Host ""
-        Write-Host "ERROR: FFmpeg encoding failed with exit code $ffmpegExitCode." -ForegroundColor Red
-        if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output -Force -ErrorAction SilentlyContinue }
-        if ($avs -and (Test-Path -LiteralPath $avs)) { Remove-Item -LiteralPath $avs -Force }
-        $encodeFailureCount++
-        continue
-    }
-
-    
-    # ===============================
-    # FINAL OUTPUT INFO (single line)
-    # ===============================
-
-    # 🔸 FIX: LiteralPath
-    if (-not (Test-Path -LiteralPath $output) -or (Get-Item -LiteralPath $output).Length -le 0) {
-        Write-Host ""
-        Write-Host "ERROR: FFmpeg returned success but did not create a non-empty output file." -ForegroundColor Red
-        if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output -Force -ErrorAction SilentlyContinue }
-        # 🔸 FIX: LiteralPath
-        if ($avs -and (Test-Path -LiteralPath $avs)) { Remove-Item -LiteralPath $avs -Force }
-        $encodeFailureCount++
-        continue
-    }
-
-    $outRes = & ffprobe -v error -select_streams v:0 `
-        -show_entries stream=width,height `
-        -of csv=p=0 "$output"
-    $outputProbeExitCode = $LASTEXITCODE
-
-    if ($outputProbeExitCode -ne 0 -or -not $outRes) {
-        Write-Host ""
-        Write-Host "ERROR: Encoded output could not be validated by ffprobe (exit $outputProbeExitCode)." -ForegroundColor Red
-        Remove-Item -LiteralPath $output -Force -ErrorAction SilentlyContinue
-        if ($avs -and (Test-Path -LiteralPath $avs)) { Remove-Item -LiteralPath $avs -Force }
-        $encodeFailureCount++
-        continue
-    }
-
-    $outRes = $outRes -replace ',', 'x'
-
-
-    # 🔸 FIX: LiteralPath
-    $outSizeMB = [math]::Round((Get-Item -LiteralPath $output).Length / 1MB, 1)
-
-    $outBr = ffprobe -v error -show_entries format=bit_rate `
-        -of default=nw=1:nk=1 "$output"
-
-    $outAvgMbps = if ($outBr) {
-        [math]::Round(($outBr / 1MB), 2)
-    }
-    else {
-        "N/A"
-    }
-
-    Write-Host ""
-    Write-Host "DONE" -ForegroundColor Green -NoNewline
-    Write-Host "  |  Resolution  :  " -NoNewline
-    Write-Host "$outRes" -ForegroundColor Green -NoNewline
-    Write-Host "  |  FileSize  :  " -NoNewline
-    Write-Host "$outSizeMB MB" -ForegroundColor Green -NoNewline
-    Write-Host "  |  BitRate  :  " -NoNewline
-    Write-Host "$outAvgMbps Mbps" -ForegroundColor Green
-
-    # 🔸 FIX: LiteralPath
-    if ($avs -and (Test-Path -LiteralPath $avs)) { Remove-Item -LiteralPath $avs -Force }
 }
 
+function Invoke-VideoGroup {
+    param([Collections.Generic.List[object]]$Group)
+
+    if ($Group.Count -eq 2) {
+        $successes = @($Group | ForEach-Object -Parallel {
+            . $using:renderLibrary
+            Invoke-VideoRender -Plan $_ -Parallel
+        } -ThrottleLimit 2)
+    } else {
+        $successes = @(Invoke-VideoRender -Plan $Group[0])
+    }
+    foreach ($path in $successes) { [void]$Completed.Add($path) }
+    $Group.Clear()
+    if ($Checkpoint -and $successes.Count) { & $Checkpoint $Completed }
+}
+
+# At most two plans are buffered. Never overlap QTGMC, CPU filters or x264 with another encode.
+$pending = [Collections.Generic.List[object]]::new()
+for ($i = $previewIndex; $i -lt $files.Count; $i++) {
+    $f = $files[$i]
+    Write-Host "[$($i + 1) / $($files.Count)] Encoding: $($f.Name)" -ForegroundColor Cyan
+    try {
+        if ($i -eq $previewIndex -and -not $Batch) {
+            $job = New-VideoPlan $f $vi $interlaceInfo
+        } else {
+            $job = New-VideoPlan $f
+        }
+    } catch {
+        Write-Host "Cannot prepare $($f.Name). $($_.Exception.Message)" -ForegroundColor Red
+        continue
+    }
+    if ($pending.Count -and -not $job.Parallel) { Invoke-VideoGroup $pending }
+    $pending.Add($job)
+    if (-not $job.Parallel -or $pending.Count -eq 2) { Invoke-VideoGroup $pending }
+}
+if ($pending.Count) { Invoke-VideoGroup $pending }
+
+$encodeFailureCount = $plan.Entries.Count - $Completed.Count
 if ($encodeFailureCount -gt 0) {
-    Write-Host "`nEncoding completed with $encodeFailureCount failure(s)." -ForegroundColor Red
-    if (-not $Batch -and -not $env:RUN_FROM_QUEUE) {
-        Write-Host ""
-        Read-Host "Press ENTER to close"
-    }
-    exit 1
+    Write-Host "Encoding completed with $encodeFailureCount failure(s)." -ForegroundColor Red
+} else {
+    Write-Host "All encodes completed." -ForegroundColor Green
 }
-
-if (-not $Batch -and -not $env:RUN_FROM_QUEUE) {
-    Write-Host "`nAll encodes completed." -ForegroundColor Green
-    Write-Host ""
-    Read-Host "Press ENTER to close"
-}
+if (-not $Batch -and -not $QueuePlan -and -not $env:RUN_FROM_QUEUE) { Read-Host "Press ENTER to close" }
+if ($encodeFailureCount) { exit 1 }
+exit 0

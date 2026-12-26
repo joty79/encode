@@ -83,6 +83,25 @@ try {
     $missingConvert = Invoke-SubtitleScript -ScriptPath $convertScript -Arguments @('-Path', (Join-Path $tempRoot 'missing.vtt'))
     Assert-Condition ($missingConvert.ExitCode -ne 0) 'Missing subtitle input must return nonzero.'
 
+    foreach ($jobs in 1, 4) {
+        $batch = Join-Path $tempRoot "batch-$jobs"
+        [void][IO.Directory]::CreateDirectory($batch)
+        foreach ($name in 'a', 'b', 'c') {
+            [IO.File]::Copy($vtt, (Join-Path $batch "$name.vtt"))
+        }
+        $folderRun = Invoke-SubtitleScript -ScriptPath $convertScript -Arguments @('-Path', $batch, '-Jobs', "$jobs")
+        Assert-Condition ($folderRun.ExitCode -eq 0) "Jobs $jobs must convert all VTT files successfully."
+        foreach ($name in 'a', 'b', 'c') {
+            $published = Join-Path $batch "$name.srt"
+            Assert-Condition ((Get-FileHash -LiteralPath $published).Hash -eq $vttOutputHash) "Jobs $jobs must preserve the expected SRT bytes."
+        }
+        [IO.File]::Copy($vtt, (Join-Path $batch 'd.vtt'))
+        $collisionRun = Invoke-SubtitleScript -ScriptPath $convertScript -Arguments @('-Path', $batch, '-Jobs', "$jobs")
+        Assert-Condition ($collisionRun.ExitCode -ne 0) "Jobs $jobs must report folder failures."
+        Assert-Condition ((Get-FileHash -LiteralPath (Join-Path $batch 'a.srt')).Hash -eq $vttOutputHash) "Jobs $jobs must preserve existing outputs."
+        Assert-Condition ((Get-FileHash -LiteralPath (Join-Path $batch 'd.srt')).Hash -eq $vttOutputHash) "Jobs $jobs must finish the independent conversion."
+    }
+
     $subtitleSource = Join-Path $tempRoot 'single-source.srt'
     Write-Utf8Text -Path $subtitleSource -Text "1`r`n00:00:00,000 --> 00:00:01,000`r`nHello from MKV`r`n"
     $singleMkv = Join-Path $tempRoot 'single.mkv'

@@ -36,6 +36,11 @@ pwsh -File 'D:\Users\joty79\scripts\encode\Video\Repair-Video.ps1' -Path 'E:\sam
 PowerShell 7 ή Windows PowerShell 5.1 και τα συνοδευτικά αρχεία `Video\lib`.
 Ο C# engine γίνεται compiled με `Add-Type`, χωρίς Python ή downloads.
 
+Στη διαδρομή `RealignAndRemoveDamage` η ανάλυση πακέτων υπολογίζει μία φορά
+τα διαστήματα αφαίρεσης και ελέγχει το όριο πριν από το render. Το κύριο script
+κάνει πλήρες decode και έλεγχο timeline μία φορά, πριν δημοσιεύσει το αποτέλεσμα.
+Για σύγκριση με την παλιά διπλή ανάλυση υπάρχει το `-LegacyPacketRepair`.
+
 Για automation:
 
 ```powershell

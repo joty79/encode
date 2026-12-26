@@ -26,7 +26,7 @@
     Non-interactive only: also move the "No audio" files into the no_audio subfolder.
 
 .PARAMETER Jobs
-    How many ffprobe run at once. Default: by the folder's drive, up to 12 on an SSD
+    Maximum simultaneous ffprobe processes, capped at the file count. By default, up to 12 on an SSD
     (never more than the CPU threads), 3 on an HDD, 4 on a network or unknown drive.
 
 .PARAMETER Glyphs
@@ -70,7 +70,7 @@ try {
 
 # ---- non-interactive: the three groups as text, honest exit code ----------------------------
 # ffprobe at once: by drive type (SSD up to 12, HDD 3), unless -Jobs says otherwise.
-$parallel = if ($Jobs -gt 0) { @{ Count = $Jobs; Drive = 'set by -Jobs' } } elseif ($Folder -and -not $folderError) { Get-AudioCheckParallelCount $Folder } else { @{ Count = 3; Drive = '' } }
+$parallel = Get-AudioCheckParallelCount -Folder $Folder -FileCount $files.Count -Jobs $Jobs
 $MaxJobs = $parallel.Count
 $ProbeTimeoutSeconds = 60
 

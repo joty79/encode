@@ -262,49 +262,25 @@ function Invoke-NativeVerificationChecked {
     return $true
 }
 
-function Get-MediaSummary {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Ffprobe,
+function Get-TimestampMetadata {
+    param([string]$Ffprobe, [string]$InputPath)
 
-        [Parameter(Mandatory = $true)]
-        [string]$InputPath
-    )
-
-    $json = & $Ffprobe -hide_banner -v error -show_format -show_streams -of json $InputPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "ffprobe metadata read failed for '$InputPath'."
-    }
-
-    return ($json | ConvertFrom-Json)
-}
-
-function New-StreamStat {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$StreamIndex,
-
-        [Parameter(Mandatory = $true)]
-        [double]$FirstPts
-    )
-
-    return [pscustomobject]@{
-        StreamIndex = $StreamIndex
-        Packets = 0
-        Gaps = 0
-        ApproxMissingSeconds = 0.0
-        MaxGapSeconds = 0.0
-        CadenceShort = 0
-        CadenceLong = 0
-        MinDeltaSeconds = [double]::PositiveInfinity
-        MaxDeltaSeconds = 0.0
-        TinyPts = 0
-        TinyDts = 0
-        PtsBackwards = 0
-        DtsBackwards = 0
-        FirstPts = $FirstPts
-        LastPts = $FirstPts
-    }
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $Ffprobe
+    $fields = @('-show_format', '-show_streams')
+    Set-ProcessStartInfoArguments -ProcessInfo $info -CommandArgs (@('-hide_banner', '-v', 'error') + $fields + @('-of', 'json', $InputPath))
+    $reader = [EncodeRepair.TimestampProbe]::new($info, 120000)
+    try {
+        $json = [Text.StringBuilder]::new()
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if ($json.Length + $line.Length -gt 8MB) { throw 'Unexpectedly large ffprobe metadata.' }
+            [void]$json.AppendLine($line)
+        }
+        $reader.CheckExit("ffprobe metadata for '$InputPath'")
+        $result = $json.ToString() | ConvertFrom-Json -ErrorAction Stop
+        if (-not $result.streams) { throw "ffprobe returned no stream map for '$InputPath'." }
+        return $result
+    } finally { $reader.Dispose() }
 }
 
 function Get-TimestampStats {
@@ -316,156 +292,30 @@ function Get-TimestampStats {
         [string]$InputPath
     )
 
-    $streamInfoJson = & $Ffprobe -hide_banner -v error -show_entries 'stream=index,codec_type' -of json $InputPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "ffprobe stream map failed for '$InputPath'."
-    }
-
-    $streamTypeByIndex = @{}
-    $streamInfo = $streamInfoJson | ConvertFrom-Json
-    foreach ($stream in @($streamInfo.streams)) {
-        $streamTypeByIndex[[string]$stream.index] = [string]$stream.codec_type
-    }
-
     $processInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $processInfo.FileName = $Ffprobe
     $probeArgs = @(
         '-hide_banner',
         '-v', 'error',
         '-show_packets',
-        '-show_entries', 'packet=stream_index,pts_time,dts_time,duration_time',
-        '-of', 'csv=p=0',
+        '-show_entries', 'packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_type',
+        '-of', 'csv=p=1',
         $InputPath
     )
 
     Set-ProcessStartInfoArguments -ProcessInfo $processInfo -CommandArgs $probeArgs
 
-    $processInfo.RedirectStandardOutput = $true
-    $processInfo.RedirectStandardError = $true
-    $processInfo.UseShellExecute = $false
-
-    $process = [System.Diagnostics.Process]::Start($processInfo)
-    $previousDtsByStream = @{}
-    $statsByStream = @{}
-    $ptsByStream = @{}
-    $durationByStream = @{}
-    $style = [Globalization.NumberStyles]::Float
-    $culture = [Globalization.CultureInfo]::InvariantCulture
-
-    while (($line = $process.StandardOutput.ReadLine()) -ne $null) {
-        if ([string]::IsNullOrWhiteSpace($line)) {
-            continue
-        }
-
-        $parts = $line.Split(',')
-        if ($parts.Count -lt 4) {
-            continue
-        }
-
-        $streamIndex = $parts[0]
-        $pts = 0.0
-        $dts = 0.0
-        $duration = 0.0
-        if (-not [double]::TryParse($parts[1], $style, $culture, [ref]$pts)) {
-            continue
-        }
-        $hasDts = [double]::TryParse($parts[2], $style, $culture, [ref]$dts)
-        [void][double]::TryParse($parts[3], $style, $culture, [ref]$duration)
-
-        if (-not $statsByStream.ContainsKey($streamIndex)) {
-            $statsByStream[$streamIndex] = New-StreamStat -StreamIndex $streamIndex -FirstPts $pts
-            $ptsByStream[$streamIndex] = [System.Collections.Generic.List[double]]::new()
-            $durationByStream[$streamIndex] = [System.Collections.Generic.List[double]]::new()
-        }
-
-        $stat = $statsByStream[$streamIndex]
-        $stat.Packets++
-        $ptsByStream[$streamIndex].Add($pts)
-        $durationByStream[$streamIndex].Add($duration)
-
-        if ($hasDts -and $previousDtsByStream.ContainsKey($streamIndex)) {
-            $dtsDelta = $dts - [double]$previousDtsByStream[$streamIndex]
-            if ($dtsDelta -lt 0) {
-                $stat.DtsBackwards++
-            }
-            if ([Math]::Abs($dtsDelta) -lt 0.0005) {
-                $stat.TinyDts++
-            }
-        }
-
-        if ($hasDts) {
-            $previousDtsByStream[$streamIndex] = $dts
-        }
-    }
-
-    $process.WaitForExit()
-    $stderr = $process.StandardError.ReadToEnd()
-    if ($process.ExitCode -ne 0) {
-        throw "ffprobe packet scan failed for '$InputPath'. $stderr"
-    }
-
-    # ffprobe emits packets in decode/demux order. H.264 B-frames therefore
-    # commonly have PTS values that go backwards even when the media is healthy.
-    # Analyze PTS cadence in presentation order; keep DTS checks in packet order.
-    foreach ($streamIndex in $ptsByStream.Keys) {
-        $stat = $statsByStream[$streamIndex]
-        [double[]]$orderedPts = $ptsByStream[$streamIndex].ToArray()
-        [double[]]$orderedDurations = $durationByStream[$streamIndex].ToArray()
-        if ($orderedPts.Count -eq 0) {
-            continue
-        }
-
-        [Array]::Sort($orderedPts, $orderedDurations)
-
-        $stat.FirstPts = $orderedPts[0]
-        $stat.LastPts = $orderedPts[$orderedPts.Count - 1]
-        for ($sampleIndex = 1; $sampleIndex -lt $orderedPts.Count; $sampleIndex++) {
-            $ptsDelta = $orderedPts[$sampleIndex] - $orderedPts[$sampleIndex - 1]
-            $expectedDuration = if ($orderedDurations[$sampleIndex] -gt 0) {
-                $orderedDurations[$sampleIndex]
-            } elseif ($orderedDurations[$sampleIndex - 1] -gt 0) {
-                $orderedDurations[$sampleIndex - 1]
-            } else {
-                0.033367
-            }
-
-            if ([Math]::Abs($ptsDelta) -lt 0.0005) {
-                $stat.TinyPts++
-                continue
-            }
-            if ($ptsDelta -lt $stat.MinDeltaSeconds) {
-                $stat.MinDeltaSeconds = $ptsDelta
-            }
-            if ($ptsDelta -gt $stat.MaxDeltaSeconds) {
-                $stat.MaxDeltaSeconds = $ptsDelta
-            }
-            if ($ptsDelta -lt ($expectedDuration - 0.0005)) {
-                $stat.CadenceShort++
-            }
-            elseif (($ptsDelta -gt ($expectedDuration + 0.0005)) -and ($ptsDelta -le 0.20)) {
-                $stat.CadenceLong++
-            }
-            if ($ptsDelta -gt [Math]::Max(0.20, $expectedDuration * 4.0)) {
-                $stat.Gaps++
-                $stat.ApproxMissingSeconds += ($ptsDelta - $expectedDuration)
-                if ($ptsDelta -gt $stat.MaxGapSeconds) {
-                    $stat.MaxGapSeconds = $ptsDelta
-                }
-            }
-        }
-    }
+    $reader = [EncodeRepair.TimestampProbe]::new($processInfo, 120000)
+    try {
+        $statsByStream = $reader.ReadPackets("ffprobe packet scan for '$InputPath'")
+    } finally { $reader.Dispose() }
+    if ($statsByStream.Count -eq 0) { throw "No usable timestamps for '$InputPath'." }
 
     $result = New-Object System.Collections.Generic.List[object]
     foreach ($streamIndex in ($statsByStream.Keys | Sort-Object {[int]$_})) {
         $stat = $statsByStream[$streamIndex]
-        $streamName = if ($streamTypeByIndex.ContainsKey($streamIndex)) {
-            $streamTypeByIndex[$streamIndex]
-        } else {
-            "stream-$streamIndex"
-        }
-
         $result.Add([pscustomobject]@{
-            Stream = $streamName
+            Stream = $stat.Kind
             Packets = $stat.Packets
             Gaps = $stat.Gaps
             CadenceShort = $stat.CadenceShort
@@ -738,7 +588,7 @@ function Invoke-TsTimestampRemux {
         throw "Temp directory does not exist: $resolvedTempDirectory"
     }
 
-    $media = Get-MediaSummary -Ffprobe $Ffprobe -InputPath $resolvedInputPath
+    $media = Get-TimestampMetadata -Ffprobe $Ffprobe -InputPath $resolvedInputPath
     $videoStream = $media.streams | Where-Object { $_.codec_type -eq 'video' } | Select-Object -First 1
     $audioStream = $media.streams | Where-Object { $_.codec_type -eq 'audio' } | Select-Object -First 1
 
@@ -776,7 +626,9 @@ function Invoke-TsTimestampRemux {
         [IO.Path]::GetFileNameWithoutExtension($resolvedOutputPath), `
         [guid]::NewGuid().ToString('N')
     $tempPath = Join-Path -Path $resolvedTempDirectory -ChildPath $tempName
-    $keepOutput = $false
+    # Keep the stage on the destination volume so publication is a single
+    # no-overwrite rename. Never delete or overwrite a competing job's file.
+    $candidate = Join-Path $outputDirectory ([guid]::NewGuid().ToString('N') + '.stage' + [IO.Path]::GetExtension($resolvedOutputPath))
 
     try {
         Invoke-NativeChecked -Exe $Ffmpeg -Label 'Stage 1/2: TS/container to MKV copy remux' -CommandArgs @(
@@ -807,20 +659,17 @@ function Invoke-TsTimestampRemux {
 
         $finalArgs += @(
             '-movflags', '+faststart',
-            $resolvedOutputPath
+            $candidate
         )
 
         Invoke-NativeChecked -Exe $Ffmpeg -Label 'Stage 2/2: MKV to MP4 copy remux with timestamp repair' -CommandArgs $finalArgs
 
-        if (-not (Test-Path -LiteralPath $resolvedOutputPath -PathType Leaf) -or
-            (Get-Item -LiteralPath $resolvedOutputPath).Length -le 0) {
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf) -or
+            (Get-Item -LiteralPath $candidate).Length -le 0) {
             throw 'FFmpeg returned success but did not create a non-empty output file.'
         }
 
-        Write-Host ''
-        Write-Host ('✅ Output: {0}' -f $resolvedOutputPath) -ForegroundColor Green
-
-        $outputStats = @(Get-TimestampStats -Ffprobe $Ffprobe -InputPath $resolvedOutputPath)
+        $outputStats = @(Get-TimestampStats -Ffprobe $Ffprobe -InputPath $candidate)
         Write-TimestampStats -Title 'Output timestamp diagnosis:' -Stats $outputStats
 
         $verificationPassed = $false
@@ -828,7 +677,7 @@ function Invoke-TsTimestampRemux {
             $verificationPassed = Invoke-NativeVerificationChecked -Exe $Ffmpeg -Label 'Verification: copy-mode remux read' -CommandArgs @(
                 '-hide_banner',
                 '-v', 'warning',
-                '-i', $resolvedOutputPath,
+                '-i', $candidate,
                 '-map', '0',
                 '-c', 'copy',
                 '-f', 'null',
@@ -845,7 +694,8 @@ function Invoke-TsTimestampRemux {
             Write-Warn 'Result: output was created, but timestamp warnings remain. Try without -SkipSettsRepair, or re-encode as a last resort.'
         }
 
-        $keepOutput = $true
+        [IO.File]::Move($candidate, $resolvedOutputPath)
+        Write-Host ('✅ Output: {0}' -f $resolvedOutputPath) -ForegroundColor Green
         [void](Remove-SourceTsAfterSuccess `
             -InputPath $resolvedInputPath `
             -OutputPath $resolvedOutputPath `
@@ -858,8 +708,8 @@ function Invoke-TsTimestampRemux {
         if ((-not $KeepTemp) -and (Test-Path -LiteralPath $tempPath)) {
             Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
         }
-        if ((-not $keepOutput) -and (Test-Path -LiteralPath $resolvedOutputPath -PathType Leaf)) {
-            Remove-Item -LiteralPath $resolvedOutputPath -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -893,7 +743,6 @@ function Invoke-FolderTimestampScan {
         foreach ($functionName in @(
             'ConvertTo-WindowsCommandLineArgument',
             'Set-ProcessStartInfoArguments',
-            'New-StreamStat',
             'Get-TimestampStats',
             'Get-TimestampIssueInfo'
         )) {
@@ -1004,6 +853,7 @@ function Invoke-FolderTimestampScan {
 }
 
 Assert-SourceCleanupRequest -KeepSource:$KeepSource -DeleteSource:$DeleteSource -NoVerify:$NoVerify
+if (-not ('EncodeRepair.TimestampProbe' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'lib\TimestampProbe.cs') }
 
 $ffmpeg = Resolve-RequiredCommand -Name 'ffmpeg'
 $ffprobe = Resolve-RequiredCommand -Name 'ffprobe'

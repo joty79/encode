@@ -3,7 +3,10 @@
 # frames of every screen at several sizes, and, when the published Avidemux build is installed, the verified engine
 # (plan for H.264 TS, refusal for MKV) through the async API. Virtual evidence for the UI; not Windows Terminal proof.
 [CmdletBinding()]
-param([string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('encode-remux-tests-' + [guid]::NewGuid().ToString('N'))))
+param(
+    [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ('encode-remux-tests-' + [guid]::NewGuid().ToString('N'))),
+    [switch]$SkipInstalledEngine
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -83,10 +86,64 @@ Assert-That ($text -match '\[A\] Drop unsupported audio') 'Audio choice offered 
 $text = (Get-Frame @('-InputFile', $mkv, '-PreviewScreen', 'plan', '-PreviewEngine', 'checking', '-Glyphs', 'Unicode') | ForEach-Object { Get-Plain $_ }) -join "`n"
 Assert-That ($text -match 'CHECKING' -and $text -match '\[P\] Playback remux') 'While Avidemux is checking, the plan and the playback choice are already there'
 
+# Exercise the dispatcher using a private test mutex and a second thread.
+# No installed Avidemux or real runtime is needed to check the ownership transitions.
+$ast = [Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+foreach ($name in 'Set-Result', 'Close-IdleRemuxRuntime') {
+    $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+function Test-FreeMutex([string]$Name) {
+    $worker = [PowerShell]::Create()
+    try {
+        [void]$worker.AddScript({
+            param($Name)
+            $mutex = [Threading.Mutex]::new($false, $Name)
+            try {
+                if (-not $mutex.WaitOne(0)) { return $false }
+                $mutex.ReleaseMutex()
+                return $true
+            } finally { $mutex.Dispose() }
+        }).AddArgument($Name)
+        $values = $worker.Invoke()
+        if ($worker.HadErrors -or $values.Count -ne 1) { throw 'Mutex observation worker failed.' }
+        return $values[0]
+    } finally { $worker.Dispose() }
+}
+$originalMutexName = $script:RemuxRuntimeMutexName
+$script:RemuxRuntimeMutexName = 'Local\encode-test-' + [guid]::NewGuid().ToString('N')
+$S = @{ Lock = Enter-RemuxRuntimeLock 0; Screen = 'plan'; Engine = 'ok'; EngineJob = $null; InitJob = $null; Mode = 'verified' }
+try {
+    Close-IdleRemuxRuntime
+    Assert-That (-not (Test-FreeMutex $script:RemuxRuntimeMutexName)) 'A usable verified plan retains exclusive settings'
+    $S.Screen = 'run'
+    Close-IdleRemuxRuntime
+    Assert-That (-not (Test-FreeMutex $script:RemuxRuntimeMutexName)) 'A verified run retains exclusive settings'
+    Set-Result 'published' 'test'
+    Assert-That (($S.Screen -eq 'result') -and (Test-FreeMutex $script:RemuxRuntimeMutexName)) 'The result screen immediately frees the runtime'
+    $S.Lock = Enter-RemuxRuntimeLock 0
+    $S.Screen = 'plan'; $S.Engine = 'refused'
+    Close-IdleRemuxRuntime
+    Assert-That (Test-FreeMutex $script:RemuxRuntimeMutexName) 'An unusable verified plan frees the runtime'
+    $S.Lock = Enter-RemuxRuntimeLock 0
+    $S.Mode = 'playback'; $S.Screen = 'run'
+    $S.EngineJob = @{ Process = [Diagnostics.Process]::GetCurrentProcess() }
+    Close-IdleRemuxRuntime
+    Assert-That (-not (Test-FreeMutex $script:RemuxRuntimeMutexName)) 'Playback waits for an active planner before unlocking'
+    $S.EngineJob.Process.Dispose()
+    $S.EngineJob = $null
+    Close-IdleRemuxRuntime
+    Assert-That (Test-FreeMutex $script:RemuxRuntimeMutexName) 'Playback alone needs no Avidemux lock'
+} finally {
+    Exit-RemuxRuntimeLock $S.Lock
+    $script:RemuxRuntimeMutexName = $originalMutexName
+}
+
 # ---- verified engine (only with the installed, published build) ------------------------------------------------------
 $installed = 'C:\Program Files\avidemux_64'
 $builds = 'Z:\ChatGPT\Avidemux\versions\builds.json'
-if ((Test-Path "$installed\avidemux.exe") -and (Test-Path $builds)) {
+if ($SkipInstalledEngine) { Write-Host 'SKIP: installed engine disabled for isolated testing' }
+elseif ((Test-Path "$installed\avidemux.exe") -and (Test-Path $builds)) {
     $lock = Enter-RemuxRuntimeLock 60000
     try {
         $rt = Initialize-RemuxRuntime -InstalledDir $installed -RuntimeRoot (Join-Path $env:LOCALAPPDATA 'MediaTools\RemuxRuntime') -BuildsJson $builds

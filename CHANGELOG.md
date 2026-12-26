@@ -2,6 +2,13 @@
 
 All notable changes to this repo are recorded here.
 
+## 2026-12-26
+
+- Media Inspector reads files in the background, prioritizes the selected row, and keeps terminal and JSON output ordered. Check Audio caps its worker pool at the number of files.
+- Video encoding reads each file's metadata once and computes its own GOP and aspect ratio. Compatible H.264 inputs use NVDEC by default with automatic CPU decode fallback. Two concurrent NVENC jobs are optional. The queue checks all targets first and saves progress after each group.
+- Audio conversion, still images and VTT support bounded parallel batches with serial fallback. Failed items and cancellations remain visible. Audio and video queues retain unfinished work.
+- MP4 packet repair reuses validated results. TS probing drains diagnostics concurrently and detects stalled probes. Verified remux releases its runtime when the last user finishes.
+
 ## 2026-11-27
 
 - New `Survey with Avidemux` (Smart Cut Cases `smartcut_cases.py survey`, John: find which of his videos the installed Avidemux refuses for Smart Cut, only in places he picks, checking a few files per family; at the end the refused files are copied as `<case>-NN.<ext>` after a space check and his yes). Folder → Media Tools → Video (after `Collect Smart Cut samples`), folder background → Media Tools, and **drive** (This PC → right-click a drive) → Media Tools, a new HKCU `Drive` binding with `Collect Smart Cut samples` and `Survey with Avidemux`. python.exe is called directly (no `wt.exe`), into `E:\SmartCut samples`, in a console window that waits at the end. Regenerated with `tools\New-MediaToolsMenu.ps1` (0 missing legacy mappings, 0 mismatches). `SmartCutCases\tests\survey_menu_args_test.py`: ALL PASS. Not imported yet: the command needs the SmartCutCases branch `claude/survey-avidemux` merged into its main checkout first.

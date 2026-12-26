@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $inspector = Join-Path $root 'Video\inspector\inspect.ps1'
 . (Join-Path $root 'Video\inspector\lib\MediaInfo.ps1')
+. (Join-Path $root 'Video\inspector\lib\MediaScan.ps1')
 Import-Module (Join-Path $root 'Video\inspector\lib\ClaudeTui.psm1') -Force
 $script:Passed = 0
 function Assert-That($Condition, [string]$Message) { if (-not $Condition) { throw "ASSERT: $Message" }; $script:Passed++; Write-Host "PASS: $Message" }
@@ -72,6 +73,68 @@ $r = Invoke-Inspector @($OutputDirectory, '-JsonPath', $json)
 $report = Get-Content -LiteralPath $json -Raw | ConvertFrom-Json
 Assert-That ($r.Code -eq 1) 'Folder with one unreadable file exits 1'
 Assert-That (@($report.files).Count -eq 5 -and @($report.files | Where-Object { -not $_.Ok }).Count -eq 1) 'Folder: every media file read, the bad one recorded, the rest kept'
+
+# ---- parallel scan and serial fallback --------------------------------------------------------------
+$serialReport = Join-Path $OutputDirectory 'serial.json'
+$serial = Invoke-Inspector @($OutputDirectory, '-Jobs', '1', '-JsonPath', $serialReport)
+$serialData = Get-Content -LiteralPath $serialReport -Raw | ConvertFrom-Json
+# FFmpeg reports a different process-local address on each invocation.
+$address = '(?<= @ )(?:0x)?[0-9a-f]{8,16}(?=\])'
+Assert-That ($serial.Code -eq $r.Code -and (($serialData.files | ConvertTo-Json -Depth 8) -replace $address, '') -ceq
+    (($report.files | ConvertTo-Json -Depth 8) -replace $address, '')) 'Serial and Auto produce the same ordered models and errors'
+$ordered = Invoke-Inspector @($multi, $audioOnly, $multi, '-Jobs', '12', '-NonInteractive')
+$names = @([regex]::Matches($ordered.Text, '(?m)^File: (.+?)\r?$') | ForEach-Object { $_.Groups[1].Value })
+Assert-That ($ordered.Code -eq 0 -and ($names -join ',') -ceq 'multiple tracks.mkv,sound.m4a,multiple tracks.mkv') 'Explicit parallel limit preserves repeated inputs and argument order'
+$gone = @(Read-MediaInfoBatch (Join-Path $OutputDirectory 'missing-tool.exe') @((Get-Item -LiteralPath $cfr), (Get-Item -LiteralPath $multi)) 2)
+Assert-That ($gone.Count -eq 2 -and -not $gone[0].Ok -and -not $gone[1].Ok) 'Launch failures return one failed model per file'
+
+# A local test tool holds the selected item until released, making the priority,
+# cancellation and timeout checks independent of ffprobe speed.
+$source = Join-Path $OutputDirectory 'probe.cs'
+$fake = Join-Path $OutputDirectory 'probe.exe'
+@'
+using System;
+using System.IO;
+public class Probe {
+    public static void Main(string[] args) {
+        string file = args[args.Length - 1];
+        if (file.EndsWith(".hold")) {
+            File.WriteAllText(file + ".started", "started");
+            for (int i = 0; i < 1000 && !File.Exists(file + ".release"); ++i)
+                System.Threading.Thread.Sleep(10);
+        }
+        Console.WriteLine("{\"format\":{\"format_name\":\"wav\"},\"streams\":[]}");
+    }
+}
+'@ | Set-Content -LiteralPath $source
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe "/out:$fake" $source
+if ($LASTEXITCODE) { throw 'Fixture compiler failed.' }
+$hold = Join-Path $OutputDirectory 'priority.hold'
+Set-Content -LiteralPath $hold -Value 'test'
+$targets = @(Get-Item -LiteralPath $cfr, $audioOnly, $multi, $hold)
+$scan = Start-MediaInfoScan $fake $targets 1 -Focus 3
+try {
+    $until = [datetime]::UtcNow.AddSeconds(5)
+    while (-not [IO.File]::Exists("$hold.started") -and [datetime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 10 }
+    Assert-That ($scan.Results.IsEmpty -and [IO.File]::Exists("$hold.started")) 'Worker starts with the selected file'
+    $scan.Queue.Focus = 2
+    Set-Content -LiteralPath "$hold.release" -Value 'go'
+    $result = @(while ($scan.Remaining -and [datetime]::UtcNow -lt $until) { Receive-MediaInfoResults $scan; Start-Sleep -Milliseconds 10 })
+    Assert-That (($result.Index -join ',') -eq '3,2,0,1') 'Selection changes get the next slot, each input exactly once'
+} finally { Stop-MediaInfoScan $scan }
+$hold = Join-Path $OutputDirectory 'timeout.hold'
+Set-Content -LiteralPath $hold -Value 'test'
+$timed = Get-MediaInfo $fake (Get-Item -LiteralPath $hold) 1
+Assert-That (-not $timed.Ok -and $timed.Error -match 'within 1 seconds') 'Timeout is reported as an error'
+$scan = Start-MediaInfoScan $fake @((Get-Item -LiteralPath $hold)) 12
+try {
+    $until = [datetime]::UtcNow.AddSeconds(5)
+    while (-not $scan.Active.Count -and [datetime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 10 }
+    Assert-That ($scan.Workers.Count -eq 1 -and $scan.Active.Count -eq 1) 'Worker count never exceeds file count'
+    $workerProcess = Get-Process -Id @($scan.Active.Keys)[0]
+} finally { Stop-MediaInfoScan $scan }
+Assert-That ($workerProcess.WaitForExit(2000) -and $scan.Active.Count -eq 0) 'Cancelling terminates the owned process and releases it'
+$workerProcess.Dispose()
 
 # ---- model edge cases (strict mode, culture) -------------------------------------------------------------
 $fi = Get-Item -LiteralPath $cfr

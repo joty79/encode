@@ -1,0 +1,111 @@
+# Run against private settings and synthetic video only.
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$root = Join-Path (Split-Path -Parent $PSScriptRoot) 'Video'
+$base = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$dir = [IO.Directory]::CreateDirectory((Join-Path $base ("video-batch-" + [guid]::NewGuid().ToString('N'))))
+$encoder = Join-Path $dir.FullName 'video_encode.ps1'
+$pwsh = (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source
+function Assert-Video($Condition, $Message) {
+    if (-not $Condition) { throw $Message }
+}
+try {
+    foreach ($sub in 'lib', 'queue', 'mixed [A] & B', 'same', 'retry') {
+        [void][IO.Directory]::CreateDirectory((Join-Path $dir.FullName $sub))
+    }
+    foreach ($src in 'video_encode.ps1', 'lib\VideoBatch.ps1', 'lib\VideoRender.ps1') {
+        [IO.File]::Copy((Join-Path $root $src), (Join-Path $dir.FullName $src))
+    }
+    $settings = Join-Path $dir.FullName 'queue\batch_settings.json'
+    '{"EncoderPreference":"x264","GOP":1}' | Set-Content -LiteralPath $settings
+    $mixed = Join-Path $dir.FullName 'mixed [A] & B'
+    foreach ($rate in 24, 50) {
+        $dst = Join-Path $mixed "$rate.mp4"
+        & ffmpeg -v error -n -f lavfi -i "color=c=blue:s=320x240:r=$rate" -t 3 -c:v libx264 -pix_fmt yuv420p $dst
+        Assert-Video ($LASTEXITCODE -eq 0) 'Fixture generation failed'
+    }
+    $log = & $pwsh -NoProfile -File $encoder -TargetPath $mixed -Batch -Jobs 2
+    Assert-Video ($LASTEXITCODE -eq 0 -and -not ($log -match 'NVDEC ->')) 'x264 must use CPU decode'
+    foreach ($rate in 24, 50) {
+        $dst = Join-Path $mixed "encoded\$rate.mp4"
+        $keys = & ffprobe -v error -select_streams v:0 -skip_frame nokey -show_entries frame=pts_time -of json $dst
+        $times = @((($keys -join '') | ConvertFrom-Json).frames.pts_time)
+        # B-frames plus make_zero can offset the first PTS. The intervals must still be one second.
+        Assert-Video ($LASTEXITCODE -eq 0 -and $times.Count -eq 3 -and
+            [math]::Abs(([double]$times[1] - [double]$times[0]) - 1) -lt 0.0001 -and
+            [math]::Abs(([double]$times[2] - [double]$times[1]) - 1) -lt 0.0001) "Wrong GOP at $rate fps ($times)"
+    }
+
+    $before = (Get-FileHash -LiteralPath $dst).Hash
+    $null = & $pwsh -NoProfile -File $encoder -TargetPath $mixed -Batch
+    Assert-Video ($LASTEXITCODE -ne 0 -and (Get-FileHash -LiteralPath $dst).Hash -eq $before) 'Existing target replaced'
+    $same = Join-Path $dir.FullName 'same'
+    foreach ($name in 'a.mp4', 'b.mp4', 'b.mkv') { [IO.File]::Copy($dst, (Join-Path $same $name)) }
+    $null = & $pwsh -NoProfile -File $encoder -TargetPath $same -Batch
+    Assert-Video ($LASTEXITCODE -ne 0 -and -not [IO.Directory]::Exists((Join-Path $same 'encoded'))) 'Collision must stop the batch before the first encode'
+
+    $retry = Join-Path $dir.FullName 'retry'
+    [IO.File]::WriteAllText((Join-Path $retry 'a.mp4'), 'bad video')
+    [IO.File]::Copy($dst, (Join-Path $retry 'b.mp4'))
+    $null = & $pwsh -NoProfile -File $encoder -TargetPath $retry -Batch 2>$null
+    Assert-Video ($LASTEXITCODE -ne 0 -and [IO.File]::Exists((Join-Path $retry 'encoded\b.mp4'))) 'One bad input blocked the next video'
+    Assert-Video (@(Get-ChildItem -LiteralPath (Join-Path $retry 'encoded') -File -Force).Count -eq 1) 'Unexpected partial file'
+
+    # Legacy settings omit Decode. An explicit CPU preference must still take precedence.
+    foreach ($mode in 'default', 'cpu', 'saved') {
+        $source = Join-Path $dir.FullName "$mode.mp4"
+        [IO.File]::Copy((Join-Path $mixed '24.mp4'), $source)
+        $options = @()
+        if ($mode -eq 'saved') {
+            '{"EncoderPreference":"auto","GOP":1,"Decode":"CPU"}' | Set-Content -LiteralPath $settings
+        } else {
+            '{"EncoderPreference":"auto","GOP":1}' | Set-Content -LiteralPath $settings
+            if ($mode -eq 'cpu') { $options = @('-Decode', 'CPU') }
+        }
+        $log = & $pwsh -NoProfile -File $encoder -TargetPath $source -Batch @options
+        $status = $LASTEXITCODE
+        Assert-Video ($status -eq 0 -and [IO.File]::Exists((Join-Path $dir.FullName "encoded\$mode.mp4"))) "Failed $mode decode"
+        $expectGpu = $mode -eq 'default' -and [bool]($log -match 'Encoder: NVENC')
+        Assert-Video ([bool]($log -match 'NVDEC -> NVENC') -eq $expectGpu) "Wrong decode choice for $mode"
+    }
+
+    # Fault injection at the process boundary. Verify retry, late collision and validation failure.
+    . (Join-Path $root 'lib\VideoRender.ps1')
+    $file = Get-Item -LiteralPath (Join-Path $retry 'b.mp4')
+    $plan = @{ File = $file; Avs = $null; Duration = 3; Nvdec = $true; Filters = @(); EncoderArgs = @('-pix_fmt','yuv420p') }
+    $target = Join-Path $retry 'encoded\b.mp4'
+    [IO.File]::Delete($target)
+    function Invoke-FFmpegWithProgress {
+        param($FFmpegArgs, $TotalSec, $Label)
+        $script:calls++
+        [IO.File]::WriteAllText($FFmpegArgs[-1], 'staging')
+        if ($FFmpegArgs -contains '-hwaccel') { return 1 }
+        if ($script:late) { [IO.File]::WriteAllText($target, 'concurrent writer') }
+        return 0
+    }
+    function ffprobe {
+        $script:LASTEXITCODE = $script:probeCode
+        '{"streams":[{"codec_name":"h264","width":320,"height":240}],"format":{"bit_rate":"1000"}}'
+    }
+    foreach ($scenario in 'invalid','late','success') {
+        $script:calls = 0
+        $script:late = $scenario -eq 'late'
+        $script:probeCode = if ($scenario -eq 'invalid') { 1 } else { 0 }
+        $published = @(Invoke-VideoRender $plan)
+        Assert-Video ($script:calls -eq 2) 'Expected exactly one CPU fallback'
+        Assert-Video (($published.Count -eq 1) -eq ($scenario -eq 'success')) 'Unexpected success status'
+        if ($script:late) {
+            Assert-Video ([IO.File]::ReadAllText($target) -eq 'concurrent writer') 'Overwrote a late target'
+            [IO.File]::Delete($target)
+        }
+        Assert-Video (@(Get-ChildItem -LiteralPath (Join-Path $retry 'encoded') -Force -Filter '.encode-*').Count -eq 0) 'Stage leaked'
+    }
+    Write-Host 'PASS: mixed frame rates, x264, preflight, bad input, NVDEC fallback, late collision and failed validation.'
+} finally {
+    $expectedParent = [IO.Path]::GetFullPath($base).TrimEnd('\')
+    if ($dir.Parent.FullName.TrimEnd('\') -eq $expectedParent -and $dir.Name -match '^video-batch-[0-9a-f]{32}$') {
+        Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+    }
+}

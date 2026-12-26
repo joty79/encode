@@ -182,6 +182,28 @@ $S = @{
 function Show-Toast([string]$Text) { $S.Toast = $Text; $S.ToastUntil = [datetime]::Now.AddSeconds(4) }
 function Safe([string]$Text) { ConvertTo-TuiSafeText $Text -SingleLine }
 
+# The result screen can stay open indefinitely. Keep the shared settings
+# exclusive while a verified plan is usable or its process is still active.
+function Close-IdleRemuxRuntime {
+    if (-not $S.Lock) { return }
+    if ($S.Screen -eq 'plan' -and $S.Engine -notin 'unavailable', 'refused') { return }
+    if ($S.Screen -eq 'run' -and $S.Mode -eq 'verified') { return }
+    # Playback can be selected before the background engine has answered.
+    # Poll until its last user exits instead of releasing the lock early.
+    if ($S.InitJob) {
+        if ($S.InitJob.State -notin 'Completed', 'Failed', 'Stopped') { return }
+        Remove-Job $S.InitJob -Force
+        $S.InitJob = $null
+    }
+    if ($S.EngineJob) {
+        if (-not $S.EngineJob.Process.HasExited) { return }
+        $S.EngineJob.Process.Dispose()
+        $S.EngineJob = $null
+    }
+    Exit-RemuxRuntimeLock $S.Lock
+    $S.Lock = $null
+}
+
 # ---- engine state machine (runs from OnPoll; nothing here blocks for long) -----------------------------------
 function Update-Engine {
     switch ($S.Engine) {
@@ -242,6 +264,12 @@ function Start-Run([string]$Mode) {
             $store = if (Test-Path -LiteralPath (Split-Path -Parent $RecordStore)) { $RecordStore } else { $null }
             $S.RunJob = Start-RemuxEngine -Runtime $S.Runtime -Mode run -File $S.Source -WorkDir $S.Work -RecordStore $store -Expect $S.EngineReport.bind
         } else {
+            if ($S.EngineJob) {
+                # Playback does not need the plan. A late cancellation must
+                # not prevent FFmpeg from starting or unlock a running plan.
+                try { Request-RemuxEngineCancel $S.EngineJob } catch { Write-Verbose $_.Exception.Message }
+            }
+            Close-IdleRemuxRuntime
             $S.RunJob = Start-PlaybackRemux $S.Plan $S.ConvertAudio $Ffmpeg $Ffprobe
         }
     } catch { Set-Result 'error' $_.Exception.Message }
@@ -249,6 +277,7 @@ function Start-Run([string]$Mode) {
 
 function Set-Result([string]$Outcome, [string]$Why, [string[]]$Rows = @()) {
     $S.Screen = 'result'; $S.RunJob = $null
+    Close-IdleRemuxRuntime
     $S.Result = @{ Outcome = $Outcome; Why = $Why; Rows = $Rows }
     $script:ExitCode = switch ($Outcome) { 'published' { 0 } 'cancelled' { 2 } 'error' { 3 } default { 1 } }
 }
@@ -553,6 +582,7 @@ try {
             if (-not $S.Plan) { $S.Plan = Get-PlaybackPlan $Ffprobe $S.Source; if (-not $S.Plan.Info.Ok) { $script:ExitCode = 3 }; $changed = $true }
             elseif ($S.Plan.Info.Ok -and $S.Screen -eq 'plan') { if (Update-Engine) { $changed = $true } }
             if ($S.Screen -eq 'run') { $null = Update-Run; $changed = $true }
+            if ($S.Lock) { Close-IdleRemuxRuntime }
         }
         if ($S.Toast -and [datetime]::Now -ge $S.ToastUntil) { $S.Toast = $null; $changed = $true }
         if ($TestQueue.Count -and $S.Screen -eq 'plan' -and $S.Plan -and $S.Engine -in 'ok', 'refused', 'unavailable') {
@@ -566,7 +596,14 @@ try {
     $failure = $_
 } finally {
     if ($S.RunJob) { Stop-Run; if ($S.Mode -eq 'verified') { try { $null = Complete-RemuxEngine $S.RunJob } catch { } } }
-    if ($S.EngineJob) { try { $S.EngineJob.Process.Kill($true) } catch { } }
+    if ($S.EngineJob) {
+        $planProcess = $S.EngineJob.Process
+        try {
+            if (-not $planProcess.HasExited) { $planProcess.Kill($true) }
+            $planProcess.WaitForExit()
+        } catch { Write-Verbose $_.Exception.Message }
+        finally { $planProcess.Dispose() }
+    }
     if ($S.InitJob) { Remove-Job $S.InitJob -Force -ErrorAction SilentlyContinue }
     Exit-RemuxRuntimeLock $S.Lock
     if ($S.Work -and (Test-Path -LiteralPath $S.Work)) { Remove-Item -LiteralPath $S.Work -Recurse -Force -ErrorAction SilentlyContinue }

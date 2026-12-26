@@ -36,6 +36,39 @@
 
 Τα scripts είναι legacy και αρκετά από αυτά έχουν δικό τους `.reg` companion για Explorer context menus.
 
+### Ταυτόχρονη επεξεργασία με PowerShell 7
+
+| Εργαλείο | Αυτόματη επιλογή | Χειροκίνητη επιλογή |
+|---|---|---|
+| Media Inspector | Έως 8 αναγνώσεις σε SSD, 2 σε HDD, 4 σε άγνωστο δίσκο ή network. Η επιλογή του χρήστη παίρνει προτεραιότητα. | `-Jobs 1` έως `-Jobs 12` |
+| Check Audio | Έως 12 σε SSD, 3 σε HDD, 4 αλλού. Ο αριθμός περιορίζεται στο πλήθος των αρχείων. | `-Jobs 1` έως `-Jobs 32` |
+| Audio encode και audio queue | Έως 4 σε SSD, 1 στους άλλους δίσκους. | Πλήκτρο J ή `-Jobs 1` έως `-Jobs 8` |
+| Στατικές εικόνες και VTT | Έως 4 ανεξάρτητες μετατροπές. Τα animations περνούν ένα ένα από FFmpeg. | `-Jobs 1` έως `-Jobs 8` |
+| Video encode και video queue | Ένα αρχείο, NVDEC σε συμβατά αρχεία και CPU decode στα υπόλοιπα. Αυτόματη επιλογή NVENC ή x264. | Ρύθμιση 5 για επιλογή decoder και 6 για δεύτερο NVENC job. |
+
+Με `-Jobs 1` οι εργασίες γίνονται σειριακά. Στο video το δεύτερο job και το NVDEC
+ισχύουν μόνο με NVENC για progressive H.264 8-bit 4:2:0 χωρίς rotation, CPU filters ή
+διαδρομή DVD. Αν αποτύχει το NVDEC, γίνεται μία νέα προσπάθεια με CPU decode για το
+συγκεκριμένο αρχείο. Το επόμενο συμβατό αρχείο ξεκινά πάλι με NVDEC. Με `-Decode CPU`
+μπορείς να επιλέξεις CPU decode για όλη την παρτίδα, διατηρώντας το NVENC. Το
+QTGMC παραμένει σειριακό ανά αρχείο με `Prefetch(14)`.
+
+Οι ουρές διατηρούν αποτυχίες και εκκρεμή αρχεία. Στο video έλεγξε πρώτα τον φάκελο
+`encoded`. Αν υπάρχει ήδη ο προορισμός ή δύο διαφορετικά αρχεία παράγουν το ίδιο
+MP4, η παρτίδα σταματά πριν από την πρώτη μετατροπή. Μετά από απότομο κλείσιμο του
+τερματικού έλεγξε τυχόν ήδη ολοκληρωμένα outputs πριν ξανατρέξεις την ουρά.
+
+```powershell
+pwsh -File '.\Video\inspector\inspect.ps1' -NonInteractive -Jobs 12 'E:\Media'
+pwsh -File '.\Video\video_encode.ps1' -TargetPath 'E:\Media' -Batch -Jobs 2
+pwsh -File '.\Video\video_encode.ps1' -TargetPath 'E:\Media' -Batch -Decode CPU -Jobs 1
+```
+
+Οι δύο εντολές video είναι εναλλακτικές. Το Survey χρησιμοποιεί το ξεχωριστό
+`SmartCutCases` και έχει δικά του όρια ανά φυσικό δίσκο.
+
+### Έλεγχος εγκατάστασης
+
 Πριν από εγκατάσταση σε νέο Windows environment, τρέξε το non-mutating preflight και συμβουλέψου το recovery plan:
 
 ```powershell
