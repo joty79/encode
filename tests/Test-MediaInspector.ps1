@@ -88,6 +88,28 @@ Assert-That ($ordered.Code -eq 0 -and ($names -join ',') -ceq 'multiple tracks.m
 $gone = @(Read-MediaInfoBatch (Join-Path $OutputDirectory 'missing-tool.exe') @((Get-Item -LiteralPath $cfr), (Get-Item -LiteralPath $multi)) 2)
 Assert-That ($gone.Count -eq 2 -and -not $gone[0].Ok -and -not $gone[1].Ok) 'Launch failures return one failed model per file'
 
+# Test drive selection independently of the test machine's storage and CIM permissions.
+& {
+    function Get-CimInstance($ClassName, $Property, $Namespace, $OperationTimeoutSec, $ErrorAction) {
+        switch ($ClassName) {
+            'MSFT_PhysicalDisk' {
+                @{ DeviceId = 0; MediaType = 4 }
+                @{ DeviceId = 1; MediaType = 3 }
+            }
+            'MSFT_Partition' {
+                @{ DiskNumber = 0; DriveLetter = 'S' }
+                @{ DiskNumber = 1; DriveLetter = 'H' }
+            }
+        }
+    }
+    $ssd = [IO.FileInfo]::new('S:\video.mp4')
+    $hdd = [IO.FileInfo]::new('H:\video.mp4')
+    $unknown = [IO.FileInfo]::new('Z:\video.mp4')
+    Assert-That ((Get-MediaInfoDriveLimit @($ssd)) -eq 12) 'Known SSDs allow twelve batch readers'
+    Assert-That ((Get-MediaInfoDriveLimit @($ssd, $hdd)) -eq 2) 'An HDD caps the entire batch at two readers'
+    Assert-That ((Get-MediaInfoDriveLimit @($ssd, $unknown)) -eq 4) 'An unidentified drive caps the batch at four readers'
+}
+
 # A local test tool holds the selected item until released, making the priority,
 # cancellation and timeout checks independent of ffprobe speed.
 $source = Join-Path $OutputDirectory 'probe.cs'
@@ -138,6 +160,21 @@ $workerProcess.Dispose()
 
 # ---- model edge cases (strict mode, culture) -------------------------------------------------------------
 $fi = Get-Item -LiteralPath $cfr
+$mixed = @'
+{"format":{"format_name":"matroska,webm"},"chapters":[{},null,{}],"streams":[
+  {"index":0,"codec_type":"video","disposition":{"attached_pic":1}},
+  {"index":1,"codec_type":"audio","codec_name":"aac","profile":"LC","tags":{"title":"Main"},"disposition":{"default":1}},
+  {"index":2,"codec_type":"attachment"},null,
+  {"index":3,"codec_type":"video","codec_name":"hevc","color_transfer":"arib-std-b67","tags":{"rotate":"180"},
+   "side_data_list":[null,{"side_data_type":"Display Matrix","rotation":90},{"side_data_type":"Display Matrix","rotation":0},{"side_data_type":"DOVI configuration record"}]},
+  {"index":4,"codec_type":"audio","codec_name":"opus"}
+]}
+'@
+$m = ConvertTo-MediaInfo $fi 0 $mixed ''
+Assert-That ($m.Ok -and $m.CoverArt -eq 1 -and $m.Attachments -eq 1 -and $m.Chapters -eq 2) 'Count covers, attachments and non-null chapters separately'
+Assert-That ($m.Video -is [array] -and $m.Video.Count -eq 1 -and $m.Video[0].Index -eq 3 -and $m.Subtitles -is [array] -and $m.Subtitles.Count -eq 0) 'One real video and no subtitles retain their array shape'
+Assert-That ($m.Video[0].Hdr -eq 'Dolby Vision' -and $m.Video[0].Rotation -eq 90) 'Dolby Vision overrides HLG and the first display matrix overrides the rotate tag'
+Assert-That (($m.Audio.Index -join ',') -eq '1,4' -and $m.Audio[0].Title -eq 'Main' -and $m.Audio[0].Flags[0] -eq 'default' -and (Format-MediaAudioLine $m.Audio[0])[0] -eq 'AAC LC') 'Audio order, title, flags and codec profile survive interleaved streams'
 $m = ConvertTo-MediaInfo $fi 0 '{"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"10"},"streams":[{"index":0,"codec_type":"video","codec_name":"h264"}]}' ''
 Assert-That ($m.Ok -and $null -eq $m.Video[0].Fps -and $null -eq $m.Video[0].BitDepth -and $m.Video[0].Scan -eq '') 'Absent ffprobe fields stay unknown under strict mode'
 Assert-That ([Math]::Abs($m.Bitrate - $fi.Length * 8 / 10) -lt 1) 'Overall bitrate falls back to size / duration'

@@ -48,7 +48,7 @@ function Stop-MediaInfoDiscovery($Discovery) {
 
 function Get-MediaInfoDriveLimit([IO.FileInfo[]]$Files) {
     # Use the slowest source for a mixed list. Fallback for network or unknown media is 4.
-    $limit = 8
+    $limit = 12
     $roots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($file in $Files) { [void]$roots.Add([IO.Path]::GetPathRoot($file.FullName)) }
     $storage = @{ Namespace = 'root\Microsoft\Windows\Storage'; OperationTimeoutSec = 2; ErrorAction = 'Stop' }
@@ -72,8 +72,11 @@ function Get-MediaInfoDriveLimit([IO.FileInfo[]]$Files) {
 }
 
 function Start-MediaInfoScan([string]$Ffprobe, [IO.FileInfo[]]$Files, [ValidateRange(0, 12)][int]$Jobs = 0,
-    [int]$TimeoutSeconds = 60, [int]$Focus = 0) {
-    $max = if ($Jobs) { $Jobs } else { [Math]::Min(8, [Environment]::ProcessorCount) }
+    [int]$TimeoutSeconds = 60, [int]$Focus = 0, [switch]$Batch) {
+    # Large CLI scans can use more of a 16-thread machine. Keep UI headroom
+    # and use the storage query below before dispatching beyond two readers.
+    $auto = if ($Batch -and [Environment]::ProcessorCount -ge 16) { 12 } else { 8 }
+    $max = if ($Jobs) { $Jobs } else { [Math]::Min($auto, [Environment]::ProcessorCount) }
     $max = [Math]::Min($Files.Count, $max)
     if (-not $max) { throw 'No files to probe.' }
     $scan = @{
@@ -171,7 +174,7 @@ function Read-MediaInfoBatch([string]$Ffprobe, [IO.FileInfo[]]$Files, [int]$Jobs
         foreach ($file in $Files) { Get-MediaInfo $Ffprobe $file }
         return
     }
-    $scan = Start-MediaInfoScan $Ffprobe $Files $Jobs
+    $scan = Start-MediaInfoScan $Ffprobe $Files $Jobs -Batch
     $pending = [object[]]::new($Files.Count)
     $next = 0
     try {

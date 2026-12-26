@@ -4,6 +4,7 @@ All notable changes to this repo are recorded here.
 
 ## 2026-12-26
 
+- Media Inspector processes streams in a single pass. Non-interactive scans on SSDs use up to 12 readers automatically when at least 16 CPU threads are available. Interactive scans retain the eight-reader limit in Auto.
 - Video encoding stops on reported decoding errors, including errors during the CPU retry. Compatible HEVC, VP9 and AV1 sources join H.264 on NVDEC. Folder batches include WebM. Optional CUDA Lanczos resizing falls back to software scaling.
 - Media Inspector reports progress during folder discovery and accepts Q to cancel. SSD audio batches scale to eight jobs. TS folder remux supports two workers on NVMe and stays serial when deleting sources.
 - Media Inspector reads files in the background, prioritizes the selected row, and keeps terminal and JSON output ordered. Check Audio caps its worker pool at the number of files.

@@ -25,8 +25,9 @@
     Write the model of every file as JSON to this new file (never overwrites). Non-interactive.
 
 .PARAMETER Jobs
-    Number of ffprobe readers, 1 to 12. Default 0 chooses up to 8 on SSD, 2 on HDD
-    or 4 on other drives, limited by available CPU threads. Use 1 for serial reads.
+    Number of ffprobe readers, 1 to 12. Auto (0) uses up to 8 on SSD, 2 on HDD
+    or 4 on other drives, limited by available CPU threads. Non-interactive SSD
+    batches can use 12 with at least 16 CPU threads. Use 1 for serial reads.
 
 .PARAMETER Glyphs
     Nerd (Windows Terminal default), Unicode or Ascii.

@@ -7,6 +7,23 @@ $script:MediaInfoExtensions = @(
 )
 $script:Inv = [Globalization.CultureInfo]::InvariantCulture
 
+# These lookups are immutable for the lifetime of a reader.
+$script:MediaCodecs = @{
+    h264 = 'H.264'; hevc = 'HEVC'; av1 = 'AV1'; vp9 = 'VP9'; vp8 = 'VP8'; mpeg2video = 'MPEG-2'; mpeg1video = 'MPEG-1'
+    wmv1 = 'WMV7'; wmv2 = 'WMV8'; wmv3 = 'WMV9'; vc1 = 'VC-1'; mjpeg = 'Motion JPEG'; prores = 'ProRes'; theora = 'Theora'; h263 = 'H.263'
+    aac = 'AAC'; ac3 = 'AC-3'; eac3 = 'E-AC-3'; dts = 'DTS'; truehd = 'TrueHD'; mp3 = 'MP3'; mp2 = 'MP2'; opus = 'Opus'; vorbis = 'Vorbis'
+    flac = 'FLAC'; alac = 'ALAC'; wmav1 = 'WMA'; wmav2 = 'WMA'; wmapro = 'WMA Pro'; amr_nb = 'AMR'
+    subrip = 'SRT'; ass = 'ASS'; ssa = 'SSA'; mov_text = 'MP4 text'; webvtt = 'WebVTT'; hdmv_pgs_subtitle = 'PGS'
+    dvd_subtitle = 'VobSub'; dvb_subtitle = 'DVB'; dvb_teletext = 'Teletext'; eia_608 = 'CEA-608'
+    mjpeg_cover = 'JPEG'; png = 'PNG'
+}
+$script:MediaExtensionsByContainer = @{
+    MP4 = @('mp4', 'm4v', 'm4a', '3gp', 'mov'); MOV = @('mov', 'mp4', 'm4v'); M4A = @('m4a'); M4V = @('m4v'); '3GP' = @('3gp')
+    MKV = @('mkv', 'mka', 'mk3d'); WebM = @('webm'); 'MPEG-TS' = @('ts', 'm2ts', 'mts', 'tsv'); M2TS = @('m2ts', 'mts')
+    'MPEG-PS' = @('mpg', 'mpeg', 'vob', 'm2v'); VOB = @('vob'); AVI = @('avi', 'divx'); WMV = @('wmv', 'asf'); WMA = @('wma', 'asf')
+    FLV = @('flv'); WAV = @('wav'); Ogg = @('ogg', 'ogv', 'oga', 'opus')
+}
+
 function Get-MediaInfoProbeArguments([string]$Path) {
     , @('-v', 'error', '-show_format', '-show_streams', '-show_chapters', '-of', 'json', $Path)
 }
@@ -114,17 +131,8 @@ function Get-MediaCodecName([string]$Type, $Stream) {
         $bits = if ($name -match '(\d+)') { " $($Matches[1])-bit" } else { '' }
         return "PCM$bits"
     }
-    $map = @{
-        h264 = 'H.264'; hevc = 'HEVC'; av1 = 'AV1'; vp9 = 'VP9'; vp8 = 'VP8'; mpeg2video = 'MPEG-2'; mpeg1video = 'MPEG-1'
-        wmv1 = 'WMV7'; wmv2 = 'WMV8'; wmv3 = 'WMV9'; vc1 = 'VC-1'; mjpeg = 'Motion JPEG'; prores = 'ProRes'; theora = 'Theora'; h263 = 'H.263'
-        aac = 'AAC'; ac3 = 'AC-3'; eac3 = 'E-AC-3'; dts = 'DTS'; truehd = 'TrueHD'; mp3 = 'MP3'; mp2 = 'MP2'; opus = 'Opus'; vorbis = 'Vorbis'
-        flac = 'FLAC'; alac = 'ALAC'; wmav1 = 'WMA'; wmav2 = 'WMA'; wmapro = 'WMA Pro'; amr_nb = 'AMR'
-        subrip = 'SRT'; ass = 'ASS'; ssa = 'SSA'; mov_text = 'MP4 text'; webvtt = 'WebVTT'; hdmv_pgs_subtitle = 'PGS'
-        dvd_subtitle = 'VobSub'; dvb_subtitle = 'DVB'; dvb_teletext = 'Teletext'; eia_608 = 'CEA-608'
-        mjpeg_cover = 'JPEG'; png = 'PNG'
-    }
     if ($name -eq 'mpeg4') { return $(if ($tag -match '^(XVID|DIVX|DX50|FMP4)$') { "MPEG-4 ($tag)" } else { 'MPEG-4 Part 2' }) }
-    if ($map.ContainsKey($name)) { return $map[$name] }
+    if ($script:MediaCodecs.ContainsKey($name)) { return $script:MediaCodecs[$name] }
     if ($name) { return $name.ToUpperInvariant() }
     'Unknown codec'
 }
@@ -154,14 +162,8 @@ function Get-MediaContainerName($Format, [string]$Extension) {
 # Whether the content does not match the file name, e.g. MPEG-TS saved as .mp4.
 function Test-MediaExtensionMismatch([string]$Container, [string]$Extension) {
     $ext = $Extension.TrimStart('.').ToLowerInvariant()
-    $expected = @{
-        MP4 = @('mp4', 'm4v', 'm4a', '3gp', 'mov'); MOV = @('mov', 'mp4', 'm4v'); M4A = @('m4a'); M4V = @('m4v'); '3GP' = @('3gp')
-        MKV = @('mkv', 'mka', 'mk3d'); WebM = @('webm'); 'MPEG-TS' = @('ts', 'm2ts', 'mts', 'tsv'); M2TS = @('m2ts', 'mts')
-        'MPEG-PS' = @('mpg', 'mpeg', 'vob', 'm2v'); VOB = @('vob'); AVI = @('avi', 'divx'); WMV = @('wmv', 'asf'); WMA = @('wma', 'asf')
-        FLV = @('flv'); WAV = @('wav'); Ogg = @('ogg', 'ogv', 'oga', 'opus')
-    }
-    if (-not $expected.ContainsKey($Container)) { return $false }
-    $expected[$Container] -notcontains $ext
+    if (-not $script:MediaExtensionsByContainer.ContainsKey($Container)) { return $false }
+    $script:MediaExtensionsByContainer[$Container] -notcontains $ext
 }
 
 function Get-MediaFlags($Stream) {
@@ -189,13 +191,17 @@ function ConvertTo-MediaVideo($s) {
         $chroma = switch ($c) { '420' { '4:2:0' } '422' { '4:2:2' } '444' { '4:4:4' } '12' { '4:2:0' } '21' { '4:2:0' } '16' { '4:2:2' } '10' { '4:2:0' } }
         if (-not ($depth -gt 0)) { $depth = if ($Matches[2]) { [int]$Matches[2] } elseif ($s.pix_fmt -like 'p010*') { 10 } else { 8 } }
     } elseif ($s.pix_fmt -like 'gray*') { $chroma = 'mono' }
-    $side = @($s.side_data_list | Where-Object { $null -ne $_ })
-    $hdr = if (@($side | Where-Object { $_.side_data_type -match 'DOVI|Dolby' }).Count) { 'Dolby Vision' }
-    elseif ($s.color_transfer -eq 'smpte2084') { 'HDR10' }
-    elseif ($s.color_transfer -eq 'arib-std-b67') { 'HLG' }
-    else { '' }
+    $hdr = switch ([string]$s.color_transfer) {
+        'smpte2084' { 'HDR10' }
+        'arib-std-b67' { 'HLG' }
+        default { '' }
+    }
+    $matrix = $null
+    foreach ($side in $s.side_data_list) {
+        if ($side.side_data_type -match 'DOVI|Dolby') { $hdr = 'Dolby Vision' }
+        if (!$matrix -and $side.side_data_type -eq 'Display Matrix') { $matrix = $side }
+    }
     $rotation = $null
-    $matrix = $side | Where-Object { $_.side_data_type -eq 'Display Matrix' } | Select-Object -First 1
     if ($matrix -and $null -ne $matrix.rotation) { $rotation = ConvertTo-MediaNumber $matrix.rotation }
     elseif ($s.tags.rotate) { $rotation = ConvertTo-MediaNumber $s.tags.rotate }
     $profile = [string]$s.profile
@@ -258,7 +264,7 @@ function ConvertTo-MediaInfo([IO.FileInfo]$File, [int]$ExitCode, [string]$Json, 
         Video = @(); Audio = @(); Subtitles = @()
     }
     $data = $null
-    if ($ExitCode -eq 0) { try { $data = $Json | ConvertFrom-Json } catch { $data = $null } }
+    if ($ExitCode -eq 0) { try { $data = ConvertFrom-Json -InputObject $Json } catch { $data = $null } }
     if ($ExitCode -ne 0 -or $null -eq $data -or $null -eq $data.format) {
         $info.Error = if ($Stderr) { $Stderr } elseif ($ExitCode -ne 0) { "ffprobe failed (exit $ExitCode)." } else { 'ffprobe returned no format information.' }
         return [pscustomobject]$info
@@ -270,13 +276,27 @@ function ConvertTo-MediaInfo([IO.FileInfo]$File, [int]$ExitCode, [string]$Json, 
     $info.Duration = ConvertTo-MediaNumber $data.format.duration
     $info.Bitrate = ConvertTo-MediaNumber $data.format.bit_rate
     if (-not ($info.Bitrate -gt 0) -and $info.Duration -gt 0) { $info.Bitrate = $File.Length * 8 / $info.Duration }
-    $info.Chapters = @($data.chapters | Where-Object { $null -ne $_ }).Count
-    $streams = @($data.streams | Where-Object { $null -ne $_ })
-    $info.CoverArt = @($streams | Where-Object { $_.codec_type -eq 'video' -and $_.disposition.attached_pic -eq 1 }).Count
-    $info.Attachments = @($streams | Where-Object { $_.codec_type -eq 'attachment' }).Count
-    $info.Video = @($streams | Where-Object { $_.codec_type -eq 'video' -and $_.disposition.attached_pic -ne 1 } | ForEach-Object { ConvertTo-MediaVideo $_ })
-    $info.Audio = @($streams | Where-Object { $_.codec_type -eq 'audio' } | ForEach-Object { ConvertTo-MediaAudio $_ })
-    $info.Subtitles = @($streams | Where-Object { $_.codec_type -eq 'subtitle' } | ForEach-Object { ConvertTo-MediaSubtitle $_ })
+    foreach ($chapter in $data.chapters) {
+        if ($null -ne $chapter) { $info.Chapters++ }
+    }
+    # Keep stream order and the JSON array shape even for zero or one track.
+    $video = [Collections.Generic.List[object]]::new()
+    $audio = [Collections.Generic.List[object]]::new()
+    $subs = [Collections.Generic.List[object]]::new()
+    foreach ($stream in $data.streams) {
+        switch ($stream.codec_type) {
+            'video' {
+                if ($stream.disposition.attached_pic -eq 1) { $info.CoverArt++ }
+                else { $video.Add((ConvertTo-MediaVideo $stream)) }
+            }
+            'audio'      { $audio.Add((ConvertTo-MediaAudio $stream)) }
+            'subtitle'   { $subs.Add((ConvertTo-MediaSubtitle $stream)) }
+            'attachment' { $info.Attachments++ }
+        }
+    }
+    $info.Video = $video.ToArray()
+    $info.Audio = $audio.ToArray()
+    $info.Subtitles = $subs.ToArray()
     [pscustomobject]$info
 }
 
@@ -332,7 +352,8 @@ function Get-MediaResolutionLabel($Video) {
 }
 
 function Format-MediaVideoCodec($Video) {
-    $text = (@($Video.Codec, $Video.Profile) | Where-Object { $_ }) -join ' '
+    $text = $Video.Codec
+    if ($Video.Profile) { $text += " $($Video.Profile)" }
     if ($Video.Level) { $text += " @ L$($Video.Level)" }
     $text
 }
@@ -356,7 +377,9 @@ function Format-MediaSize2D($Video) {
 
 function Format-MediaAudioLine($Audio) {
     $parts = [Collections.Generic.List[string]]::new()
-    $parts.Add((@($Audio.Codec, $Audio.Profile) | Where-Object { $_ }) -join ' ')
+    $codec = $Audio.Codec
+    if ($Audio.Profile) { $codec += " $($Audio.Profile)" }
+    $parts.Add($codec)
     if ($Audio.Channels) { $parts.Add($Audio.Channels) }
     if ($Audio.SampleRate) { $parts.Add(($Audio.SampleRate / 1000).ToString('0.###', $script:Inv) + ' kHz') }
     $rate = Format-MediaBitrate $Audio.Bitrate
