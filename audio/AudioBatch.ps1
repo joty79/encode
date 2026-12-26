@@ -7,25 +7,52 @@ function Get-AudioSsdLimit([int]$LogicalProcessors = [Environment]::ProcessorCou
 }
 
 function Get-AudioBatchLimit($Files, [int]$Jobs) {
+    foreach ($item in $Files) { $item.SerialDisk = $null }
     if ($Jobs) { return [Math]::Min($Files.Count, $Jobs) }
     if ($Files.Count -le 1) { return $Files.Count }
+    $storage = Join-Path $PSScriptRoot '..\lib\MediaStorage.ps1'
+    if (-not [IO.File]::Exists($storage)) { return 1 }
+    . $storage
     $roots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($item in $Files) { [void]$roots.Add([IO.Path]::GetPathRoot($item.Path)) }
-    # Keep one reader on spinning media, unknown and network volumes, including mixed queues.
-    $storage = @{ Namespace = 'root\Microsoft\Windows\Storage'; OperationTimeoutSec = 2; ErrorAction = 'Stop' }
-    try {
-        $ssd = @{}
-        foreach ($disk in (Get-CimInstance @storage -ClassName MSFT_PhysicalDisk -Property DeviceId, MediaType)) {
-            if ($disk.MediaType -eq 4) { $ssd[[string]$disk.DeviceId] = $true }
+    $map = Get-MediaStorageMap -Roots @($roots)
+    $slowDisks = [Collections.Generic.HashSet[string]]::new()
+    $slots = 0
+    foreach ($item in $Files) {
+        $disk = $map[[IO.Path]::GetPathRoot($item.Path)]
+        if ($disk.Kind -eq 'SSD') { $slots++ }
+        else {
+            $item.SerialDisk = $disk.Key
+            if ($slowDisks.Add($disk.Key)) { $slots++ }
         }
-        foreach ($partition in (Get-CimInstance @storage -ClassName MSFT_Partition -Property DriveLetter, DiskNumber)) {
-            if ($partition.DriveLetter -and $ssd[[string]$partition.DiskNumber]) {
-                [void]$roots.Remove("$($partition.DriveLetter):\")
-            }
+    }
+    [Math]::Min($slots, (Get-AudioSsdLimit))
+}
+
+# Keep only the head of each HDD/unknown queue eligible until its probe or
+# encode + verify finishes. The caller's file list stays in retry order.
+function New-AudioWorkQueue($Files) {
+    $ready = [Collections.Generic.LinkedList[object]]::new()
+    $waiting = @{}
+    foreach ($item in $Files) {
+        $key = $item['SerialDisk']
+        if ($key -and $waiting.ContainsKey($key)) { $waiting[$key].Enqueue($item) }
+        else {
+            if ($key) {
+                $waiting[$key] = [Collections.Generic.Queue[object]]::new()
+                # Start the serial lanes early so they can run alongside long SSD queues.
+                [void]$ready.AddFirst($item)
+            } else { [void]$ready.AddLast($item) }
         }
-    } catch { return 1 }
-    if ($roots.Count) { return 1 }
-    [Math]::Min($Files.Count, (Get-AudioSsdLimit))
+    }
+    @{ Ready = $ready; Waiting = $waiting }
+}
+
+function Complete-AudioSlot($Queue, $Item) {
+    $key = $Item['SerialDisk']
+    if ($key -and $Queue.Waiting[$key].Count) {
+        [void]$Queue.Ready.AddFirst($Queue.Waiting[$key].Dequeue())
+    }
 }
 
 function Get-AudioBatchInputs([string[]]$Paths, [string[]]$Extensions) {
@@ -79,7 +106,7 @@ function Get-AudioEncodeArguments($Item, [string]$Format) {
     $options = switch ($Format) {
         'extract' {
             $codec = if ($Item.Info.Codec -eq 'pcm_dvd') { 'pcm_s16le' } else { 'copy' }
-            @('-map', "0:$($Item.Info.Index)", '-c:a', $codec)
+            @('-c:a', $codec)
         }
         'aac'  { @('-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '192k') }
         'mp3'  { @('-c:a', 'libmp3lame', '-b:a', '192k') }
@@ -89,11 +116,12 @@ function Get-AudioEncodeArguments($Item, [string]$Format) {
         'opus' { @('-c:a', 'libopus', '-b:a', '96k') }
         default { throw "Unknown format $Format." }
     }
-    if ($Format -in 'aac', 'mp3', 'ac3', 'opus') {
-        $options += @('-ar', [string]$rate, '-avoid_negative_ts', 'make_zero')
-    }
+    # libopus cannot encode 44.1 kHz. Let FFmpeg negotiate a supported rate.
+    if ($Format -in 'aac', 'mp3', 'ac3') { $options += @('-ar', [string]$rate) }
+    if ($Format -in 'aac', 'mp3', 'ac3', 'opus') { $options += @('-avoid_negative_ts', 'make_zero') }
+    # Match the exact stream inspected by Probe, including for conversions.
     @('-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror', '-n', '-abort_on', 'empty_output',
-        '-i', $Item.Path, '-vn', '-sn') + $options + @($Item.Stage)
+        '-i', $Item.Path, '-map', "0:$($Item.Info.Index)", '-vn', '-sn') + $options + @($Item.Stage)
 }
 
 function Start-AudioChild($Item, [string]$Step, $Tools, [string]$Format) {
@@ -121,7 +149,7 @@ function Start-AudioChild($Item, [string]$Step, $Tools, [string]$Format) {
     $psi.StandardOutputEncoding = $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
     $proc = [Diagnostics.Process]::Start($psi)
     try {
-        @{ Item = $Item; Step = $Step; Process = $proc; Started = [Diagnostics.Stopwatch]::StartNew()
+        @{ Item = $Item; Step = $Step; Process = $proc; EndTask = $proc.WaitForExitAsync(); Started = [Diagnostics.Stopwatch]::StartNew()
            Stdout = $proc.StandardOutput.ReadToEndAsync(); Stderr = $proc.StandardError.ReadToEndAsync() }
     } catch {
         Stop-AudioChild $proc
@@ -183,21 +211,24 @@ function Complete-AudioChild($Child, [string]$Format) {
 
 function Invoke-AudioBatchPhase($Files, [string]$Step, $Tools, [string]$Format, [int]$Limit) {
     $active = [Collections.Generic.List[object]]::new()
+    $queue = New-AudioWorkQueue $Files
     $cursor = 0
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $nextUpdate = 1
     try {
-        while ($cursor -lt $Files.Count -or $active.Count) {
+        while ($queue.Ready.Count -or $active.Count) {
             if (-not [Console]::IsInputRedirected -and [Console]::KeyAvailable) {
                 $key = [Console]::ReadKey($true)
                 if ($key.Key -eq 'Escape' -or ($key.Key -eq 'C' -and ($key.Modifiers -band [ConsoleModifiers]::Control))) {
                     throw [OperationCanceledException]::new('Stopped. Finished outputs were kept.')
                 }
             }
-            while ($cursor -lt $Files.Count -and $active.Count -lt $Limit) {
-                $item = $Files[$cursor++]
+            while ($queue.Ready.Count -and $active.Count -lt $Limit) {
+                $item = $queue.Ready.First.Value
+                $queue.Ready.RemoveFirst()
+                $cursor++
                 try { $active.Add((Start-AudioChild $item $Step $Tools $Format)) }
-                catch { $item.Error = $_.Exception.Message }
+                catch { $item.Error = $_.Exception.Message; Complete-AudioSlot $queue $item }
             }
             for ($n = $active.Count - 1; $n -ge 0; $n--) {
                 $child = $active[$n]
@@ -210,17 +241,21 @@ function Invoke-AudioBatchPhase($Files, [string]$Step, $Tools, [string]$Format, 
                     Complete-AudioChild $child $Format
                     if ($child.Step -eq 'Encode') {
                         $active.Add((Start-AudioChild $item 'Verify' $Tools $Format))
+                        continue
                     } elseif ($item.Success) {
                         Write-Host "Saved $($item.Output)" -ForegroundColor Green
                     }
                 } catch { $item.Error = $_.Exception.Message }
                 finally { Stop-AudioChild $child.Process }
+                Complete-AudioSlot $queue $item
             }
             if ($clock.Elapsed.TotalSeconds -ge $nextUpdate) {
                 Write-Host "$Step  $($cursor - $active.Count)/$($Files.Count) finished, $($active.Count) running   $($clock.Elapsed.ToString('hh\:mm\:ss'))" -ForegroundColor DarkGray
                 $nextUpdate += 5
             }
-            if ($active.Count -and ($active.Count -eq $Limit -or $cursor -eq $Files.Count)) { Start-Sleep -Milliseconds 15 }
+            if ($active.Count -and ($active.Count -eq $Limit -or -not $queue.Ready.Count)) {
+                [void][Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$active.EndTask, 15)
+            }
         }
     } finally {
         foreach ($child in $active) {

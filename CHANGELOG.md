@@ -2,6 +2,15 @@
 
 All notable changes to this repo are recorded here.
 
+## 2026-12-27
+
+- Check Audio verifies file identity across both probes and the final no-overwrite move. Changed or unverifiable files stay in place. Press R to rescan failed moves. Idle scan workers now wait for work.
+- Audio conversions select the probed stream explicitly. Opus accepts 44.1 kHz sources. Audio batches wake on process completion and share per-disk Auto limits across drive letters.
+- Media Inspector schedules mixed disks independently, reuses filtered rows and handles empty search results.
+- Two-job NVENC batches refill each slot independently, including CUDA resizing. Encodes with missing expected audio are rejected before publication. Queue checkpoints follow each published output. CPU resize retries, QTGMC and x264 stay serial.
+- Simple single-chunk WebP files skip an extra probe. Up to two animations can convert together with full decode checks and no-overwrite publication.
+- Repair and Playback respond to process completion. Large timeline scans use an optional C# reader. Remux verifies both runtime inventories with up to four SHA-256 workers on NVMe.
+
 ## 2026-12-26
 
 - Fixed Unicode source paths and lost or shifted frames in QTGMC encodes. Audio follows the filtered video timeline, preserving known start offsets. The encoder rejects mismatched frame counts or missing audio before publishing the MP4.

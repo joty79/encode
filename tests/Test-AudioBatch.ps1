@@ -46,6 +46,7 @@ Assert-AudioTest ((Get-AudioSsdLimit 1) -eq 1 -and (Get-AudioSsdLimit 7) -eq 3 -
         } elseif ($ClassName -eq 'MSFT_Partition') {
             @{ DiskNumber = 0; DriveLetter = 'D' }
             @{ DiskNumber = 1; DriveLetter = 'H' }
+            @{ DiskNumber = 1; DriveLetter = 'I' }
         } else { throw "Unexpected storage query $ClassName" }
     }
     $files = @(1..10 | ForEach-Object { @{ Path = "D:\$_.wav" } })
@@ -53,10 +54,27 @@ Assert-AudioTest ((Get-AudioSsdLimit 1) -eq 1 -and (Get-AudioSsdLimit 7) -eq 3 -
     Assert-AudioTest ((Get-AudioBatchLimit $files[0..1] 0) -eq [Math]::Min(2, (Get-AudioSsdLimit))) 'Auto cannot exceed the number of files'
     foreach ($path in 'H:\slow.wav', 'U:\unknown.wav', '\\server\share\network.wav') {
         $files[0].Path = $path
-        Assert-AudioTest ((Get-AudioBatchLimit $files 0) -eq 1) "Mixed queue stays serial with $path"
+        Assert-AudioTest ((Get-AudioBatchLimit $files 0) -eq (Get-AudioSsdLimit)) "SSD remains available alongside $path"
     }
+    $files[0].Path = 'H:\first.wav'
+    $files[1].Path = 'I:\second.wav'
+    $files[2].Path = '\\server\share\network.wav'
+    $files[3].Path = 'U:\unknown.wav'
+    Assert-AudioTest ((Get-AudioBatchLimit $files[0..1] 0) -eq 1) 'HDD partitions share one slot'
+    Assert-AudioTest ((Get-AudioBatchLimit $files[2..3] 0) -eq 1) 'Unknown drives and network share one slot'
+    $null = Get-AudioBatchLimit $files 0
+    $workQueue = New-AudioWorkQueue $files
+    Assert-AudioTest ($workQueue.Ready.Count -eq 8 -and $workQueue.Waiting.Count -eq 2) 'Slow disks do not block SSD inputs'
+    $head = $workQueue.Ready.First.Value
+    $workQueue.Ready.RemoveFirst()
+    Assert-AudioTest ($head.Path -eq '\\server\share\network.wav') 'Slow queues get a head start'
+    $head = $workQueue.Ready.First.Value
+    $workQueue.Ready.RemoveFirst()
+    Complete-AudioSlot $workQueue $head
+    Assert-AudioTest ($workQueue.Ready.First.Value.Path -eq 'I:\second.wav') 'Next HDD item released before other SSD work'
     Assert-AudioTest ((Get-AudioBatchLimit $files 1) -eq 1 -and (Get-AudioBatchLimit $files 4) -eq 4 -and
         (Get-AudioBatchLimit $files[0..1] 8) -eq 2) 'Manual limits preserve serial fallback, override Auto and respect file count'
+    Assert-AudioTest ((New-AudioWorkQueue $files).Ready.Count -eq 10) 'Explicit job limit clears disk restrictions'
 }
 
 $wav = Join-Path $folder "John's input.wav"
@@ -71,6 +89,20 @@ foreach ($format in 'aac','mp3','ac3','flac','wav','opus') {
     Assert-AudioTest ((Get-DecodedHash $a) -eq (Get-DecodedHash $b)) "Both $format outputs fully decode to identical PCM"
 }
 Assert-AudioTest ((Get-FileHash -LiteralPath $wav).Hash -eq $before) 'Original input bytes preserved'
+# A default stereo track must not replace the first (mono) track shown in the menu.
+$multi = Join-Path $work 'multi.mkv'
+New-AudioFixture @('-f','lavfi','-i','sine=f=430:r=44100:d=2','-f','lavfi','-i','sine=f=910:r=48000:d=2',
+    '-map','0:a','-map','1:a','-c:a','pcm_s16le','-ac:a:1','2','-disposition:a:0','0','-disposition:a:1','default',$multi)
+$mono = Join-Path $work 'mono.wav'
+New-AudioFixture @('-i',$multi,'-map','0:a:0','-c:a','copy',$mono)
+foreach ($format in 'aac','opus') {
+    foreach ($inputPath in $multi,$mono) {
+        $null = Invoke-AudioScript audio_encode @('-InputFile', $inputPath, '-Batch', '-Format', $format, '-Jobs', '1')
+    }
+    Assert-AudioTest ((Get-DecodedHash "$work\encoded\multi.$format") -eq (Get-DecodedHash "$work\encoded\mono.$format")) "First 44.1 kHz track is used for $format"
+}
+$opusRate = & ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate -of csv=p=0 "$work\encoded\mono.opus"
+Assert-AudioTest ($LASTEXITCODE -eq 0 -and $opusRate -eq '48000') '44.1 kHz source converts to playable Opus at 48 kHz'
 $encoded = Join-Path $folder "encoded\John's input.aac"
 $stamp = [IO.File]::GetLastWriteTimeUtc($encoded)
 $null = Invoke-AudioScript audio_encode @('-InputFile', $wav, '-Batch', '-Format', 'aac') 1
@@ -116,7 +148,7 @@ Assert-AudioTest (((Get-AudioQueueItems $queueFile) -join '|') -ceq "$wav|$wav2"
 $refused = $false
 try { Update-AudioQueue $queueFile @($ok) @() } catch { $refused = $true }
 Assert-AudioTest ($refused -and (Get-AudioQueueItems $queueFile).Count -eq 2) 'Conflicting manual queue edit refused'
-$fake = @{ Path = $wav; Info = @{ SampleRate = 48000 }; Output = "$work\encoded\failed.aac"; Success = $false; Error = '' }
+$fake = @{ Path = $wav; Info = @{ Index = 0; SampleRate = 48000 }; Output = "$work\encoded\failed.aac"; Success = $false; Error = '' }
 $tools = @{ Encoder = (Get-Command ffprobe.exe).Source; Probe = (Get-Command ffprobe.exe).Source }
 Invoke-AudioBatchPhase @($fake) Encode $tools aac 1
 Assert-AudioTest ($fake.Error -match 'Encode failed' -and -not $fake.Success -and -not [IO.File]::Exists($fake.Output)) 'A native conversion failure cannot publish an output'

@@ -34,6 +34,49 @@ function Get-VideoBatchExtensions {
     '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.mpg', '.mpeg', '.vob', '.ts', '.webm'
 }
 
+# Workers return a published path or request an exclusive CPU scale retry.
+function Start-VideoRender($Pool, $Pending, $Plan, $Library) {
+    $worker = {
+        param($Library, $Plan)
+        . $Library
+        Invoke-VideoRender -Plan $Plan -Parallel
+    }
+    $ps = $null
+    try {
+        $ps = [PowerShell]::Create()
+        $ps.RunspacePool = $Pool
+        [void]$ps.AddScript($worker).AddArgument($Library).AddArgument($Plan)
+        $handle = $ps.BeginInvoke()
+    } catch {
+        if ($ps) { $ps.Dispose() }
+        Write-Warning "Video worker could not start: $($_.Exception.Message)"
+        return $false
+    }
+    # Once submitted, a render must never be resubmitted on scheduling errors.
+    $Pending.Add(@{ PS = $ps; Handle = $handle; Wait = $handle.AsyncWaitHandle; Plan = $Plan })
+    return $true
+}
+
+function Receive-VideoRender($Pending) {
+    $handles = [Threading.WaitHandle[]]$Pending.Wait
+    do { $index = [Threading.WaitHandle]::WaitAny($handles, 250) } while ($index -eq [Threading.WaitHandle]::WaitTimeout)
+    $task = $Pending[$index]
+    $Pending.RemoveAt($index)
+    try {
+        $results = $task.PS.EndInvoke($task.Handle)
+        if ($results.Count -eq 1) {
+            if ($results[0] -ceq $task.Plan.File.FullName) { return $task.Plan.File.FullName }
+            if ($results[0].PSObject.Properties['RetryCpuScale'] -and $results[0].RetryCpuScale) {
+                $task.Plan.Nvdec = $false
+                return $task.Plan
+            }
+        }
+        if ($task.PS.HadErrors) { Write-Warning "Video worker failed: $($task.PS.Streams.Error[0])" }
+    } catch {
+        Write-Warning "Video worker failed: $($_.Exception.Message)"
+    } finally { $task.PS.Dispose() }
+}
+
 # Expand a folder once in the established extension order, without changing the caller's location.
 function Get-VideoBatch {
     param([Parameter(Mandatory)][string[]]$Paths)

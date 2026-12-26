@@ -16,8 +16,6 @@ function Test-RemuxPayloadExcluded([string]$Rel) {
         ($name -ieq 'avidemux_smartcut_analyze.exe') -or ($name -ieq 'runtime-manifest.json')
 }
 
-function Get-RemuxFileSha([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
-
 function Get-RemuxPackageFiles([string]$Dir) {
     $root = (Resolve-Path -LiteralPath $Dir).Path.TrimEnd('\')
     Get-ChildItem -LiteralPath $root -Recurse -File -Attributes !ReparsePoint | ForEach-Object {
@@ -41,11 +39,47 @@ function Enter-RemuxRuntimeLock([int]$TimeoutMs) {
 }
 function Exit-RemuxRuntimeLock($Mutex) { if ($Mutex) { try { $Mutex.ReleaseMutex() } catch {}; $Mutex.Dispose() } }
 
+function Get-RemuxHashLimit([string]$InstalledDir, [string]$RuntimeRoot) {
+    $storage = [IO.Path]::Combine($PSScriptRoot, '..\..\lib\MediaStorage.ps1')
+    if (-not [IO.File]::Exists($storage) -or [Environment]::ProcessorCount -lt 4) { return 1 }
+    . $storage
+    $roots = @(foreach ($dir in $InstalledDir, $RuntimeRoot) { [IO.Path]::GetPathRoot($dir) })
+    $map = Get-MediaStorageMap -Roots $roots
+    foreach ($rootPath in $roots) {
+        if (-not $rootPath -or -not $map[$rootPath]['Nvme']) { return 1 }
+    }
+    return 4
+}
+
 # Relative path (lower case, '/') -> SHA-256 of every payload file; and its digest as versions\Payload.ps1 computes it
 # (the "payload_digest" of a published build in builds.json).
-function Get-RemuxInventory([string]$Dir) {
+function Get-RemuxInventory([string]$Dir, [ValidateRange(1,4)][int]$Workers = 1) {
     $inv = @{}
-    foreach ($f in Get-RemuxPackageFiles $Dir) { $inv[($f.Rel -replace '\\', '/').ToLowerInvariant()] = Get-RemuxFileSha $f.Item.FullName }
+    $files = @(Get-RemuxPackageFiles $Dir)
+    if ($Workers -gt 1 -and $files.Count -gt 1) {
+        # Start large binaries first. Each worker returns independent hashes,
+        # leaving path normalization and the ordered digest on the calling thread.
+        $queue = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+        foreach ($f in ($files | Sort-Object { $_.Item.Length } -Descending)) { $queue.Enqueue($f) }
+        $rows = @(1..$Workers | ForEach-Object -ThrottleLimit $Workers -Parallel {
+            $work = $using:queue
+            $file = $null
+            while ($work.TryDequeue([ref]$file)) {
+                $hash = Get-FileHash -LiteralPath $file.Item.FullName -Algorithm SHA256 -ErrorAction Stop
+                @{ Rel = $file.Rel; Hash = $hash.Hash }
+            }
+        })
+        if ($rows.Count -ne $files.Count) { throw 'Incomplete remux payload inventory.' }
+    } else {
+        $rows = @(foreach ($f in $files) {
+            $hash = Get-FileHash -LiteralPath $f.Item.FullName -Algorithm SHA256 -ErrorAction Stop
+            @{ Rel = $f.Rel; Hash = $hash.Hash }
+        })
+    }
+    foreach ($row in $rows) {
+        $key = ($row.Rel -replace '\\', '/').ToLowerInvariant()
+        $inv.Add($key, $row.Hash.ToLowerInvariant())
+    }
     return $inv
 }
 function Get-RemuxInventoryDigest([hashtable]$Inv) {
@@ -72,7 +106,8 @@ function Initialize-RemuxRuntime {
         $result.Problem = "The installed Avidemux ($InstalledDir) has no headless remux yet. Install a build that has it (Time Machine)."
         return $result
     }
-    $installed = Get-RemuxInventory $InstalledDir
+    $workers = Get-RemuxHashLimit $InstalledDir $RuntimeRoot
+    $installed = Get-RemuxInventory $InstalledDir $workers
     $exeSha = $installed['avidemux.exe']
     foreach ($f in 'ffmpeg.exe', 'ffprobe.exe') { if (-not $installed.ContainsKey($f)) { $result.Problem = "$f is missing in $InstalledDir."; return $result } }
     # The installed folder must be a published build, byte for byte.
@@ -94,7 +129,7 @@ function Initialize-RemuxRuntime {
         try {
             $m = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json -AsHashtable
             $valid = $m.version -eq 2 -and $m.digest -eq $digest -and (Test-RemuxInventoryEqual $installed $m.files) -and
-                (Test-RemuxInventoryEqual $installed (Get-RemuxInventory $dir))
+                (Test-RemuxInventoryEqual $installed (Get-RemuxInventory $dir $workers))
         } catch { $valid = $false }
     }
     if (-not $valid) {
@@ -107,7 +142,7 @@ function Initialize-RemuxRuntime {
             if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
             Copy-Item -LiteralPath $f.Item.FullName -Destination $target
         }
-        if (-not (Test-RemuxInventoryEqual $installed (Get-RemuxInventory $dir))) {
+        if (-not (Test-RemuxInventoryEqual $installed (Get-RemuxInventory $dir $workers))) {
             $result.Problem = 'The private copy of Avidemux does not match the installed folder (it changed while it was copied?).'
             return $result
         }
@@ -231,7 +266,7 @@ function Invoke-RemuxEngine {
     $job = Start-RemuxEngine -Runtime $Runtime -Mode $Mode -File $File -WorkDir $WorkDir -Expect $Expect -RecordStore $RecordStore -StartTimeoutSeconds $StartTimeoutSeconds
     $shown = ''
     while (Update-RemuxEngine $job) {
-        Start-Sleep -Milliseconds 100
+        [void]$job.Process.WaitForExit(100)
         if ($OnProgress -and $job.Last -and $job.Last -ne $shown) { $shown = $job.Last; & $OnProgress $job.Phase $job.Percent }
         if ($ShouldCancel -and (& $ShouldCancel)) { Request-RemuxEngineCancel $job }
     }

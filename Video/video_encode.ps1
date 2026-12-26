@@ -607,7 +607,7 @@ function Show-SettingsMenu {
         Write-Host "Encoder: " -NoNewline
         Write-Host "$(Get-EncoderSelectionDisplay)" -ForegroundColor Green
         Write-Host "5) Decode: $Decode (NVDEC for compatible H.264, HEVC, VP9 and AV1, automatic CPU fallback)"
-        Write-Host "6) NVENC jobs: $Jobs (filtered video and QTGMC stay serial)"
+        Write-Host "6) NVENC jobs: $Jobs (includes CUDA resize, CPU filters and QTGMC stay serial)"
         Write-Host "7) Resize engine: $ResizeEngine (CUDA Lanczos needs NVDEC, otherwise CPU)"
 
         Write-Host ""
@@ -903,46 +903,68 @@ function New-VideoPlan {
         AudioOffset = $aCheck.Offset
         CudaScale = $cudaScale
         Nvdec = $compatible -and $Decode -eq 'NVDEC' -and (-not $vfArgs.Count -or $cudaScale)
-        Parallel = $compatible -and -not $vfArgs.Count -and $Jobs -eq 2 -and $PSVersionTable.PSVersion.Major -ge 7
+        Parallel = $compatible -and (-not $vfArgs.Count -or $cudaScale) -and $Jobs -eq 2 -and $PSVersionTable.PSVersion.Major -ge 7
     }
 }
 
-function Invoke-VideoGroup {
-    param([Collections.Generic.List[object]]$Group)
-
-    if ($Group.Count -eq 2) {
-        $successes = @($Group | ForEach-Object -Parallel {
-            . $using:renderLibrary
-            Invoke-VideoRender -Plan $_ -Parallel
-        } -ThrottleLimit 2)
-    } else {
-        $successes = @(Invoke-VideoRender -Plan $Group[0])
-    }
-    foreach ($path in $successes) { [void]$Completed.Add($path) }
-    $Group.Clear()
-    if ($Checkpoint -and $successes.Count) { & $Checkpoint $Completed }
+# Only the queue owner records a file, and only after its no-overwrite publication.
+function Save-VideoResult($Path) {
+    if ($Path -and $Completed.Add($Path) -and $Checkpoint) { & $Checkpoint $Completed }
 }
 
-# At most two plans are buffered. Never overlap QTGMC, CPU filters or x264 with another encode.
+function Wait-VideoSlot([switch]$Drain) {
+    $retries = [Collections.Generic.List[object]]::new()
+    while ($pending.Count -and ($Drain -or $pending.Count -eq 2 -or $retries.Count)) {
+        $result = Receive-VideoRender $pending
+        if ($result -is [string]) { Save-VideoResult $result }
+        elseif ($result) { $retries.Add($result) }
+    }
+    foreach ($retry in $retries) { Save-VideoResult (Invoke-VideoRender -Plan $retry) }
+}
+
+$pool = $null
 $pending = [Collections.Generic.List[object]]::new()
-for ($i = $previewIndex; $i -lt $files.Count; $i++) {
-    $f = $files[$i]
-    Write-Host "[$($i + 1) / $($files.Count)] Encoding: $($f.Name)" -ForegroundColor Cyan
-    try {
-        if ($i -eq $previewIndex -and -not $Batch) {
-            $job = New-VideoPlan $f $vi $interlaceInfo
-        } else {
-            $job = New-VideoPlan $f
+try {
+    for ($i = $previewIndex; $i -lt $files.Count; $i++) {
+        # Release either slot as soon as its render finishes. Drain both before
+        # idet/QTGMC so a long analysis cannot delay an earlier checkpoint.
+        $f = $files[$i]
+        if ($pending.Count) { Wait-VideoSlot -Drain:($f.Extension -in '.mpg','.mpeg','.vob') }
+        Write-Host "[$($i + 1) / $($files.Count)] Encoding: $($f.Name)" -ForegroundColor Cyan
+        try {
+            if ($i -eq $previewIndex -and -not $Batch) {
+                $job = New-VideoPlan $f $vi $interlaceInfo
+            } else {
+                $job = New-VideoPlan $f
+            }
+        } catch {
+            Write-Host "Cannot prepare $($f.Name). $($_.Exception.Message)" -ForegroundColor Red
+            if ($pending.Count -and $pending[0].Handle.IsCompleted) { Wait-VideoSlot -Drain }
+            continue
         }
-    } catch {
-        Write-Host "Cannot prepare $($f.Name). $($_.Exception.Message)" -ForegroundColor Red
-        continue
+        if ($job.Parallel -and -not $pool -and $i + 1 -lt $files.Count) {
+            try {
+                $state = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+                $pool = [runspacefactory]::CreateRunspacePool(1, 2, $state, $Host)
+                $pool.Open()
+            } catch {
+                if ($pool) { $pool.Dispose(); $pool = $null }
+                $Jobs = 1
+                Write-Warning 'Cannot start video workers. Continuing serially.'
+            }
+        }
+        if ($pool -and $job.Parallel) {
+            if (Start-VideoRender $pool $pending $job $renderLibrary) { continue }
+            $Jobs = 1
+        }
+        Wait-VideoSlot -Drain
+        Save-VideoResult (Invoke-VideoRender -Plan $job)
     }
-    if ($pending.Count -and -not $job.Parallel) { Invoke-VideoGroup $pending }
-    $pending.Add($job)
-    if (-not $job.Parallel -or $pending.Count -eq 2) { Invoke-VideoGroup $pending }
+    Wait-VideoSlot -Drain
+} finally {
+    foreach ($task in $pending) { $task.PS.Dispose() }
+    if ($pool) { $pool.Dispose() }
 }
-if ($pending.Count) { Invoke-VideoGroup $pending }
 
 $encodeFailureCount = $plan.Entries.Count - $Completed.Count
 if ($encodeFailureCount -gt 0) {

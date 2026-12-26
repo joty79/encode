@@ -121,7 +121,7 @@ function Invoke-RepairBackground {
         $pending = $worker.BeginInvoke()
         while (-not $pending.IsCompleted) {
             Update-RepairActivity $activity
-            Start-Sleep -Milliseconds 250
+            [void]$pending.AsyncWaitHandle.WaitOne(250)
         }
         $value = $worker.EndInvoke($pending)
         if ($worker.HadErrors) { throw ($worker.Streams.Error | Out-String) }

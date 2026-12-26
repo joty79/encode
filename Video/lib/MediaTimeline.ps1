@@ -7,12 +7,22 @@ function Get-MediaTimelineReport {
         [Parameter(Mandatory = $true)][string]$InputPath
     )
 
-    $metadataJson = & $Ffprobe -v error -show_entries stream=index,codec_type -of json $InputPath
+    $metadataJson = & $Ffprobe -v error -show_entries stream=index,codec_type,nb_frames:format=duration -of json $InputPath
     if ($LASTEXITCODE -ne 0) { throw "Timeline stream probe failed: $InputPath" }
     $metadata = ($metadataJson | Out-String) | ConvertFrom-Json
+    # Short clips finish sooner without paying Add-Type's compiler startup.
+    # Files without reliable duration or frame metadata stay on the original path.
+    $useCompiled = [bool]('EncodeRepair.TimelineStream' -as [type])
+    if ($metadata.PSObject.Properties['format'] -and $metadata.format.PSObject.Properties['duration'] -and
+        [string]$metadata.format.duration -match '^\d+(\.\d+)?$' -and [double]$metadata.format.duration -ge 1200) {
+        $useCompiled = $true
+    }
     $byIndex = @{}
     foreach ($stream in $metadata.streams) {
         if ($stream.codec_type -notin @('video', 'audio')) { continue }
+        if ($stream.PSObject.Properties['nb_frames'] -and [string]$stream.nb_frames -match '^\d+$' -and [double]$stream.nb_frames -ge 60000) {
+            $useCompiled = $true
+        }
         $byIndex[[int]$stream.index] = [pscustomobject]@{
             Index = [int]$stream.index
             Type = [string]$stream.codec_type
@@ -40,7 +50,19 @@ function Get-MediaTimelineReport {
     $culture = [Globalization.CultureInfo]::InvariantCulture
     $numberStyle = [Globalization.NumberStyles]::Float
     try {
-        while (($line = $process.StandardOutput.ReadLine()) -ne $null) {
+        # Fall back only before consuming any packets. A failed scan must
+        # never be retried on an incomplete stream or reported as healthy.
+        if ($useCompiled -and -not ('EncodeRepair.TimelineStream' -as [type])) {
+            try { Add-Type -LiteralPath (Join-Path $PSScriptRoot 'MediaTimeline.cs') -ErrorAction Stop }
+            catch {
+                Write-Verbose "Compiled timeline helper unavailable. Using PowerShell. $($_.Exception.Message)"
+                $useCompiled = $false
+            }
+        }
+        if ($useCompiled) {
+            $compiled = [EncodeRepair.TimelineStream]::Read($process.StandardOutput, [int[]]$byIndex.Keys)
+        }
+        while (-not $useCompiled -and ($line = $process.StandardOutput.ReadLine()) -ne $null) {
             $parts = $line.Split(',')
             $streamIndex = 0
             if ($parts.Count -lt 3 -or -not [int]::TryParse($parts[0], [ref]$streamIndex)) { continue }
@@ -61,52 +83,67 @@ function Get-MediaTimelineReport {
         $probeExitCode = $process.ExitCode
         $stderr = $stderrTask.GetAwaiter().GetResult()
         if ($probeExitCode -ne 0) { throw "Timeline packet probe failed ($probeExitCode): $stderr" }
-    } finally { $process.Dispose() }
+    } finally {
+        try { if (-not $process.HasExited) { $process.Kill() } }
+        finally { $process.Dispose() }
+    }
 
     $rows = [System.Collections.Generic.List[object]]::new()
     foreach ($streamIndex in ($byIndex.Keys | Sort-Object)) {
         $stat = $byIndex[$streamIndex]
-        [double[]]$times = $stat.Pts.ToArray()
-        # Packets arrive in decode order. Sorting PTS avoids treating healthy
-        # B-frame reordering as broken presentation timing; DTS remains ordered.
-        [Array]::Sort($times)
-        $positiveDeltas = [System.Collections.Generic.List[double]]::new()
-        $duplicatePts = 0
-        for ($i = 1; $i -lt $times.Length; $i++) {
-            $delta = $times[$i] - $times[$i - 1]
-            if ($delta -gt 0) { $positiveDeltas.Add($delta) } else { $duplicatePts++ }
-        }
-        [double[]]$cadences = $positiveDeltas.ToArray()
-        [Array]::Sort($cadences)
-        $cadence = 0.0
-        if ($cadences.Length -gt 0) {
-            $middle = [int][Math]::Floor($cadences.Length / 2.0)
-            $cadence = $cadences[$middle]
-            if ($cadences.Length % 2 -eq 0) { $cadence = ($cadence + $cadences[$middle - 1]) / 2.0 }
-        }
-        # Do not trust packet duration here: muxers may stretch it across the
-        # entire gap. Median PTS cadence also avoids using the depressed avg FPS.
-        $threshold = [Math]::Max(0.20, 4.0 * $cadence)
-        $gaps = [System.Collections.Generic.List[object]]::new()
-        $totalExcess = 0.0
-        $maxHold = 0.0
-        for ($i = 1; $i -lt $times.Length; $i++) {
-            $delta = $times[$i] - $times[$i - 1]
-            if ($delta -gt $threshold) {
-                $gaps.Add([pscustomobject]@{ Before = $times[$i - 1]; After = $times[$i]; Seconds = $delta })
-                $totalExcess += $delta - $cadence
-                $maxHold = [Math]::Max($maxHold, $delta)
+        $kind = $stat.Type
+        if ($useCompiled) {
+            $stat = $compiled[$streamIndex]
+            $cadence = $stat.CadenceSeconds
+            $duplicatePts = $stat.DuplicatePts
+            $maxHold = $stat.MaxHoldSeconds
+            $totalExcess = $stat.GapExcessSeconds
+            $gaps = $stat.Gaps
+            $insufficient = $stat.InsufficientTiming
+        } else {
+            [double[]]$times = $stat.Pts.ToArray()
+            # Packets arrive in decode order. Sorting PTS avoids treating healthy
+            # B-frame reordering as broken presentation timing; DTS remains ordered.
+            [Array]::Sort($times)
+            $positiveDeltas = [System.Collections.Generic.List[double]]::new()
+            $duplicatePts = 0
+            for ($i = 1; $i -lt $times.Length; $i++) {
+                $delta = $times[$i] - $times[$i - 1]
+                if ($delta -gt 0) { $positiveDeltas.Add($delta) } else { $duplicatePts++ }
             }
+            [double[]]$cadences = $positiveDeltas.ToArray()
+            [Array]::Sort($cadences)
+            $cadence = 0.0
+            if ($cadences.Length -gt 0) {
+                $middle = [int][Math]::Floor($cadences.Length / 2.0)
+                $cadence = $cadences[$middle]
+                if ($cadences.Length % 2 -eq 0) { $cadence = ($cadence + $cadences[$middle - 1]) / 2.0 }
+            }
+            # Do not trust packet duration here: muxers may stretch it across the
+            # entire gap. Median PTS cadence also avoids using the depressed avg FPS.
+            $threshold = [Math]::Max(0.20, 4.0 * $cadence)
+            $gaps = [System.Collections.Generic.List[object]]::new()
+            $totalExcess = 0.0
+            $maxHold = 0.0
+            for ($i = 1; $i -lt $times.Length; $i++) {
+                $delta = $times[$i] - $times[$i - 1]
+                if ($delta -gt $threshold) {
+                    $gaps.Add([pscustomobject]@{ Before = $times[$i - 1]; After = $times[$i]; Seconds = $delta })
+                    $totalExcess += $delta - $cadence
+                    $maxHold = [Math]::Max($maxHold, $delta)
+                }
+            }
+            $insufficient = $cadences.Length -lt 2
         }
         $needsReview = $gaps.Count -gt 0 -or $stat.NonIncreasingDts -gt 0 -or $duplicatePts -gt 0 -or
-            $stat.MissingPts -gt 0 -or $stat.MissingDts -gt 0 -or $cadences.Length -lt 2
+            $stat.MissingPts -gt 0 -or $stat.MissingDts -gt 0 -or $insufficient
         $rows.Add([pscustomobject]@{
-            Index = $streamIndex; Type = $stat.Type; PacketCount = $stat.PacketCount
+            Index = $streamIndex; Type = $kind; PacketCount = $stat.PacketCount
             CadenceSeconds = $cadence; GapCount = $gaps.Count; MaxHoldSeconds = $maxHold
             GapExcessSeconds = $totalExcess; Gaps = $gaps.ToArray()
             NonIncreasingDts = $stat.NonIncreasingDts; DuplicatePts = $duplicatePts
             MissingPts = $stat.MissingPts; MissingDts = $stat.MissingDts
-            InsufficientTiming = $cadences.Length -lt 2; NeedsReview = $needsReview
+            InsufficientTiming = $insufficient; NeedsReview = $needsReview
         })
     }
     return [pscustomobject]@{

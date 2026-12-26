@@ -95,6 +95,14 @@ try {
     Assert-Condition ($animatedVideo.codec_name -eq 'h264') 'Animated output must use H.264.'
     Assert-Condition ([int]$animatedVideo.nb_read_frames -eq 2) 'Animated output must retain both frames.'
     Assert-Condition ([math]::Abs($animatedDuration - 0.6) -lt 0.08) 'Animated output must preserve variable frame timing.'
+    & {
+        . (Join-Path $repoRoot 'Video\lib\SmartImage.ps1')
+        Assert-Condition (Test-SimpleWebP $staticInput) 'Plain VP8 still may skip ffprobe.'
+        Assert-Condition (-not (Test-SimpleWebP $animatedInput)) 'Extended WebP must use animation detection.'
+        $incomplete = Join-Path $tempRoot 'incomplete.webp'
+        [IO.File]::WriteAllBytes($incomplete, [IO.File]::ReadAllBytes($staticInput)[0..23])
+        Assert-Condition (-not (Test-SimpleWebP $incomplete)) 'Truncated WebP must take the full probe path.'
+    }
 
     $avifDir = New-TestDirectory -Name 'static-avif'
     $avifInput = Join-Path $avifDir 'still.avif'
@@ -141,10 +149,15 @@ try {
         [IO.File]::Copy($staticInput, (Join-Path $batch 'same.webp'))
         [IO.File]::Copy($avifInput, (Join-Path $batch 'same.avif'))
         [IO.File]::Copy($animatedInput, (Join-Path $batch 'animated.webp'))
+        [IO.File]::Copy($animatedInput, (Join-Path $batch 'second.webp'))
         & $magick -size 40x40 xc:none -fill red -draw 'circle 20,20 30,30' (Join-Path $batch 'alpha.webp')
         if ($LASTEXITCODE -ne 0) { throw 'Failed to create a transparent WebP fixture.' }
         $run = Invoke-ConversionScript -InputPath $batch -Jobs $jobs
-        Assert-Condition ($run.ExitCode -ne 0 -and $run.Combined -match '3 succeeded, 1 failed') "Jobs $jobs must report the same-stem collision."
+        Assert-Condition ($run.ExitCode -ne 0 -and $run.Combined -match '4 succeeded, 1 failed') "Jobs $jobs must report the same-stem collision."
+        foreach ($stem in 'animated','second') {
+            $clip = Join-Path $batch "animation\$stem.mp4"
+            Assert-Condition ((Get-FileHash -LiteralPath $clip).Hash -eq (Get-FileHash -LiteralPath $animatedOutput).Hash) "Jobs $jobs must preserve animation timing and frames."
+        }
         $winner = Join-Path $batch 'converted\same.jpg'
         Assert-Condition ((Get-FileHash -LiteralPath $winner).Hash -eq (Get-FileHash -LiteralPath $avifOutput).Hash) "Jobs $jobs must keep the first same-stem result."
         $opaque = & $magick identify -format '%[opaque]' (Join-Path $batch 'converted\alpha.png')

@@ -93,21 +93,79 @@ Assert-That ($gone.Count -eq 2 -and -not $gone[0].Ok -and -not $gone[1].Ok) 'Lau
     function Get-CimInstance($ClassName, $Property, $Namespace, $OperationTimeoutSec, $ErrorAction) {
         switch ($ClassName) {
             'MSFT_PhysicalDisk' {
-                @{ DeviceId = 0; MediaType = 4 }
+                @{ DeviceId = 0; MediaType = 4; BusType = 17 }
                 @{ DeviceId = 1; MediaType = 3 }
+                @{ DeviceId = 2; MediaType = 3 }
             }
             'MSFT_Partition' {
                 @{ DiskNumber = 0; DriveLetter = 'S' }
                 @{ DiskNumber = 1; DriveLetter = 'H' }
+                @{ DiskNumber = 1; DriveLetter = 'I' }
+                @{ DiskNumber = 2; DriveLetter = 'J' }
             }
         }
     }
     $ssd = [IO.FileInfo]::new('S:\video.mp4')
     $hdd = [IO.FileInfo]::new('H:\video.mp4')
     $unknown = [IO.FileInfo]::new('Z:\video.mp4')
-    Assert-That ((Get-MediaInfoDriveLimit @($ssd)) -eq 12) 'Known SSDs allow twelve batch readers'
-    Assert-That ((Get-MediaInfoDriveLimit @($ssd, $hdd)) -eq 2) 'An HDD caps the entire batch at two readers'
-    Assert-That ((Get-MediaInfoDriveLimit @($ssd, $unknown)) -eq 4) 'An unidentified drive caps the batch at four readers'
+    $partition = [IO.FileInfo]::new('I:\video.mp4')
+    $other = [IO.FileInfo]::new('J:\video.mp4')
+    $network = [IO.FileInfo]::new('\\example.invalid\test\video.mp4')
+    . (Join-Path $root 'lib\MediaStorage.ps1')
+    $map = Get-MediaStorageMap @('S:\','H:\','Z:\')
+    Assert-That ($map['S:\'].Nvme -and -not $map['H:\'].Nvme -and -not $map['Z:\'].Nvme) 'NVMe requires a confirmed SSD on the NVMe bus'
+    Assert-That ((Get-MediaInfoDrivePlan @($ssd)).Limit -eq 12) 'Known SSDs allow twelve batch readers'
+    Assert-That ((Get-MediaInfoDrivePlan @($hdd, $partition)).Limit -eq 2) 'Partitions of the same HDD share two slots'
+    Assert-That ((Get-MediaInfoDrivePlan @($hdd, $other)).Limit -eq 4) 'Two separate HDDs allow two slots each'
+    Assert-That ((Get-MediaInfoDrivePlan @($network, $unknown)).Limit -eq 4) 'Unidentified roots share a conservative pool'
+    $plan = Get-MediaInfoDrivePlan @($ssd, $hdd, $partition, $unknown, $network)
+    Assert-That ($plan.Limit -eq 12 -and $plan.Mixed.Disks.Count -eq 3 -and
+        ($plan.Mixed.ByIndex.Limit -join ',') -eq '12,2,2,4,4') 'Mixed SSD, HDD and unidentified roots have independent limits'
+
+    # Stall two HDD readers while storage detection finishes. Only the mock
+    # below sees these invented paths. No drive or network share is accessed.
+    if ([Environment]::ProcessorCount -gt 2) {
+        function Get-MediaInfo($Signal, $File, $Timeout, $Scan) {
+            $letter = $File.FullName[0]
+            if ($letter -in 'H','I') {
+                $until = [DateTime]::UtcNow.AddSeconds(10)
+                while (-not $Scan.Cancel.IsCancellationRequested -and -not [IO.File]::Exists($Signal) -and [DateTime]::UtcNow -lt $until) {
+                    [Threading.Thread]::Sleep(5)
+                }
+            }
+            $File.FullName
+        }
+        $library = $script:MediaInfoLibrary
+        $script:MediaInfoLibrary = Join-Path $OutputDirectory 'mock-readers.ps1'
+        $signal = Join-Path $OutputDirectory 'release'
+        $mock = @(
+            "function Get-CimInstance { $((Get-Item Function:Get-CimInstance).Definition) }"
+            "function Get-MediaInfo { $((Get-Item Function:Get-MediaInfo).Definition) }"
+        )
+        Set-Content -LiteralPath $script:MediaInfoLibrary -Value $mock
+        $files = @($hdd, $partition, $hdd, $partition, $ssd, $ssd, $ssd)
+        $scan = $null
+        try {
+            $scan = Start-MediaInfoScan $signal $files
+            $until = [DateTime]::UtcNow.AddSeconds(5)
+            while ($scan.Results.Count -lt 3 -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 5 }
+            $early = @(Receive-MediaInfoResults $scan)
+            Assert-That ((($early.Index | Sort-Object) -join ',') -eq '4,5,6') 'SSD work finishes while HDD slots are occupied'
+            Assert-That ($scan.Queue.Mixed.ByIndex[0].Busy -eq 2 -and -not $scan.Queue.Taken[2] -and
+                -not $scan.Queue.Taken[3]) 'The two initial readers count towards the shared HDD cap'
+            $scan.Queue.Focus = 3
+            [IO.File]::WriteAllText($signal, 'go')
+            $all = $early + @(while ($scan.Remaining -and [DateTime]::UtcNow -lt $until) { Receive-MediaInfoResults $scan; Start-Sleep -Milliseconds 5 })
+            Assert-That ((($all.Index | Sort-Object) -join ',') -eq '0,1,2,3,4,5,6') 'Mixed scheduling preserves every index exactly once'
+        } finally {
+            Stop-MediaInfoScan $scan
+            $script:MediaInfoLibrary = $library
+        }
+    }
+
+    function Get-CimInstance { throw 'Synthetic CIM failure' }
+    $fallback = Get-MediaInfoDrivePlan @($ssd, $hdd)
+    Assert-That ($fallback.Limit -eq 4 -and $null -eq $fallback.Mixed) 'CIM failures use four readers without a mixed plan'
 }
 
 # A local test tool holds the selected item until released, making the priority,
@@ -222,12 +280,20 @@ $text = Get-KeyFrame @('DownArrow', 'Enter')
 Assert-That ($text -match "(?m)^ multiple tracks\.mkv\s+·\s+2 of 5" -and $text -match '\[Esc\] Back') 'Enter opens the selected file, with its position and a Back key'
 $text = Get-KeyFrame @('DownArrow', 'Enter', 'RightArrow')
 Assert-That ($text -match '3 of 5') 'Right arrow moves to the next file'
+$text = Get-KeyFrame @('DownArrow', 'Enter', 'RightArrow', 'Escape')
+Assert-That ($text -match '│ ▶ sound\.m4a' -and $text -match '3/5') 'The cached list follows file navigation on return'
+$text = Get-KeyFrame @('f', 'm', 'p', '4', 'Enter', 'Enter', 'RightArrow', 'Escape')
+Assert-That ($text -match '│ ▶ transport\.mp4' -and $text -match '2/3') 'The cached filtered list preserves its own index'
 $text = Get-KeyFrame @('DownArrow', 'Enter', 'Escape')
 Assert-That ($text -match 'Files' -and $text -match "│ ▶ $([regex]::Escape($second))")'Esc returns to the list on the same file'
 $text = Get-KeyFrame @('f', 't', 'r', 'a', 'n', 's')
 Assert-That ($text -match '1 of 5' -and $text -match 'transport\.mp4') 'F filters the list by name'
 $text = Get-KeyFrame @('f', 't', 'Escape')
 Assert-That ($text -notmatch '1 of 5' -and $text -match 'transport\.mp4') 'Esc clears the filter, it does not quit'
+$text = Get-KeyFrame @('f', 'z', 'z')
+Assert-That ($text -match 'No matches' -and $text -match '0 of 5') 'A filter with no matches keeps an empty list and details screen'
+$text = Get-KeyFrame @('f', 'z', 'z', 'Escape')
+Assert-That ($text -notmatch 'No matches' -and $text -match '1/5') 'Clearing an empty filter restores the full list and selection'
 Assert-That ((Get-KeyFrame @('Escape')) -match 'Q quits') 'Esc on the top list never quits'
 Assert-That ((Get-KeyFrame @('Escape') $cfr 'file') -match 'Q quits') 'Esc on a single file never quits'
 Assert-That ((Get-KeyFrame @('q')) -match 'QUIT after q') 'Q quits'

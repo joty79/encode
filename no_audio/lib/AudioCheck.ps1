@@ -5,6 +5,13 @@
 $script:AudioCheckExtensions = @('.mp4', '.m4v', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.ts', '.m2ts', '.mts', '.mpg', '.mpeg', '.vob')
 $script:AudioCheckFolderName = 'no_audio'
 
+function Resolve-AudioCheckDirectory([string]$TargetDirectory) {
+    # Explorer's "%V" for a drive root can arrive as D:".
+    $target = $TargetDirectory.Trim().TrimEnd('"')
+    if ($target -match '^[A-Za-z]:$') { $target += '\' }
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($target)
+}
+
 # Video files directly inside $Folder (not recursive, like the original tool), sorted by name.
 function Get-AudioCheckFiles([string]$Folder) {
     , @(Get-ChildItem -LiteralPath $Folder -File -Force -ErrorAction Stop |
@@ -144,11 +151,31 @@ function Invoke-AudioCheckProbeOnce([string]$Ffprobe, [string]$Path, [int]$Timeo
     (an FLV with audio from 0:40, found by the Fable review 2026-11-16) looked silent and would
     have been moved. Only "no audio" candidates pay for the deep read.
 #>
-function Invoke-AudioCheckProbe([AllowNull()][string]$Ffprobe, [string]$Path, [int]$TimeoutSeconds = 60, $Track = $null, $Token = $null) {
+function Invoke-AudioCheckProbe([AllowNull()][string]$Ffprobe, [string]$Path, [int]$TimeoutSeconds = 60, $Track = $null, $Token = $null, [bool]$CanMove = $true) {
     if (-not $Ffprobe) { return ConvertTo-AudioCheckResult -1 '' 'ffprobe was not found on PATH.' }
-    $first = Invoke-AudioCheckProbeOnce $Ffprobe $Path $TimeoutSeconds -Track $Track -Token $Token
-    if ($first.Status -ne 'NoAudio') { return $first }
-    $deep = Invoke-AudioCheckProbeOnce $Ffprobe $Path $TimeoutSeconds -Deep -Track $Track -Token $Token
+    $guard = $null
+    try {
+        # Pin the source against replacement and writing across both reads.
+        # A plain text report without -Move needs no guard or native code.
+        if ($CanMove) { $guard = [IO.File]::OpenHandle($Path, 'Open', 'Read', 'Read') }
+        $first = Invoke-AudioCheckProbeOnce $Ffprobe $Path $TimeoutSeconds -Track $Track -Token $Token
+        if ($first.Status -ne 'NoAudio') { return $first }
+        $deep = Invoke-AudioCheckProbeOnce $Ffprobe $Path $TimeoutSeconds -Deep -Track $Track -Token $Token
+        if ($CanMove -and $deep.Status -eq 'NoAudio') {
+            # The worker pool shares Track. Only one worker compiles the helper.
+            if (-not ('Encode.AudioCheckIdentity' -as [type])) {
+                if ($null -ne $Track) { [Threading.Monitor]::Enter($Track) }
+                try {
+                    if (-not ('Encode.AudioCheckIdentity' -as [type])) {
+                        Add-Type -Path (Join-Path $PSScriptRoot 'AudioCheckIdentity.cs') -ErrorAction Stop
+                    }
+                } finally { if ($null -ne $Track) { [Threading.Monitor]::Exit($Track) } }
+            }
+            $deep.Identity = [Encode.AudioCheckIdentity]::new($guard)
+        }
+    } catch {
+        return ConvertTo-AudioCheckResult -1 '' "Cannot verify the audio source. $($_.Exception.Message)"
+    } finally { if ($null -ne $guard) { $guard.Dispose() } }
     switch ($deep.Status) {
         'NoAudio' { return $deep }
         'Audio' {
@@ -175,10 +202,10 @@ function Invoke-AudioCheckProbe([AllowNull()][string]$Ffprobe, [string]$Path, [i
 #>
 $script:AudioCheckLibPath = $PSCommandPath
 
-function Start-AudioCheckScanner([AllowNull()][string]$Ffprobe, [int]$Workers, [int]$TimeoutSeconds = 60) {
+function Start-AudioCheckScanner([AllowNull()][string]$Ffprobe, [int]$Workers, [int]$TimeoutSeconds = 60, [bool]$CanMove = $true) {
     if ($Workers -lt 1) { return $null }
     $scanner = @{
-        Todo = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+        Todo = [Collections.Concurrent.BlockingCollection[string]]::new()
         Done = [Collections.Concurrent.ConcurrentQueue[object]]::new()
         Track = [Collections.Concurrent.ConcurrentDictionary[int, object]]::new()
         Cancel = [Threading.CancellationTokenSource]::new()
@@ -187,28 +214,29 @@ function Start-AudioCheckScanner([AllowNull()][string]$Ffprobe, [int]$Workers, [
     }
     $scanner.Pool.Open()
     $worker = {
-        param($Lib, $Ffprobe, $Timeout, $Todo, $Done, $Track, $Token)
+        param($Lib, $Ffprobe, $Timeout, $Todo, $Done, $Track, $Token, $CanMove)
         . $Lib
-        $path = $null
         while (-not $Token.IsCancellationRequested) {
-            if ($Todo.TryDequeue([ref]$path)) {
-                # Every path gets exactly one result, so a waiting caller can never hang on it.
-                try { $result = Invoke-AudioCheckProbe $Ffprobe $path $Timeout $Track $Token }
-                catch { $result = ConvertTo-AudioCheckResult -1 '' "Check failed: $($_.Exception.Message)" }
-                if (-not $Token.IsCancellationRequested) { $Done.Enqueue(@{ Path = $path; Result = $result }) }
-            } else { [void]$Token.WaitHandle.WaitOne(20) }
+            # Sleep until a scan or retry arrives. Cancellation wakes every idle worker.
+            try { $path = $Todo.Take($Token) }
+            catch [OperationCanceledException] { break }
+            if ($Token.IsCancellationRequested) { break }
+            # Every path gets exactly one result, so a waiting caller can never hang on it.
+            try { $result = Invoke-AudioCheckProbe $Ffprobe $path $Timeout $Track $Token $CanMove }
+            catch { $result = ConvertTo-AudioCheckResult -1 '' "Check failed: $($_.Exception.Message)" }
+            if (-not $Token.IsCancellationRequested) { $Done.Enqueue(@{ Path = $path; Result = $result }) }
         }
     }
     for ($i = 0; $i -lt $Workers; $i++) {
         $ps = [powershell]::Create()
         $ps.RunspacePool = $scanner.Pool
-        [void]$ps.AddScript($worker).AddArgument($script:AudioCheckLibPath).AddArgument($Ffprobe).AddArgument($TimeoutSeconds).AddArgument($scanner.Todo).AddArgument($scanner.Done).AddArgument($scanner.Track).AddArgument($scanner.Cancel.Token)
+        [void]$ps.AddScript($worker).AddArgument($script:AudioCheckLibPath).AddArgument($Ffprobe).AddArgument($TimeoutSeconds).AddArgument($scanner.Todo).AddArgument($scanner.Done).AddArgument($scanner.Track).AddArgument($scanner.Cancel.Token).AddArgument($CanMove)
         $scanner.Shells.Add(@{ PS = $ps; Handle = $ps.BeginInvoke() })
     }
     $scanner
 }
 
-function Add-AudioCheckScan($Scanner, [string]$Path) { $Scanner.Todo.Enqueue($Path) }
+function Add-AudioCheckScan($Scanner, [string]$Path) { $Scanner.Todo.Add($Path) }
 
 # $false when every worker has ended (they only end on a stop or a crash), so nothing more will come.
 function Test-AudioCheckScannerAlive($Scanner) {
@@ -236,19 +264,24 @@ function Stop-AudioCheckScanner($Scanner) {
     foreach ($p in @($Scanner.Track.Values)) { try { $p.Kill($true) } catch { } }  # started during the wait
     foreach ($s in $Scanner.Shells) { try { $s.PS.Dispose() } catch { } }
     try { $Scanner.Pool.Dispose() } catch { }
+    $Scanner.Todo.Dispose()
+    $Scanner.Cancel.Dispose()
 }
 
 # Moves one file into <its folder>\no_audio. Never overwrites; the source stays on any failure.
-function Move-AudioCheckFile([string]$Path) {
+function Move-AudioCheckFile([string]$Path, $Result) {
     try {
         if (-not [IO.File]::Exists($Path)) { return @{ Ok = $false; Destination = $null; Error = 'The file is no longer there.' } }
+        if (-not $Result -or $Result.Status -ne 'NoAudio' -or -not $Result.ContainsKey('Identity') -or
+            $Result.Identity -isnot [Encode.AudioCheckIdentity]) {
+            throw 'The source has no verified silent result. Scan again.'
+        }
         $folder = Join-Path ([IO.Path]::GetDirectoryName($Path)) $script:AudioCheckFolderName
         $destination = Join-Path $folder ([IO.Path]::GetFileName($Path))
         if ([IO.File]::Exists($destination) -or [IO.Directory]::Exists($destination)) {
             return @{ Ok = $false; Destination = $destination; Error = "Already exists, not replaced: $destination" }
         }
-        [void][IO.Directory]::CreateDirectory($folder)
-        [IO.File]::Move($Path, $destination, $false)
+        $Result.Identity.Move($Path, $destination)
         @{ Ok = $true; Destination = $destination; Error = $null }
     } catch {
         @{ Ok = $false; Destination = $null; Error = $_.Exception.Message }

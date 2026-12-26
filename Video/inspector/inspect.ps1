@@ -25,9 +25,10 @@
     Write the model of every file as JSON to this new file (never overwrites). Non-interactive.
 
 .PARAMETER Jobs
-    Number of ffprobe readers, 1 to 12. Auto (0) uses up to 8 on SSD, 2 on HDD
-    or 4 on other drives, limited by available CPU threads. Non-interactive SSD
-    batches can use 12 with at least 16 CPU threads. Use 1 for serial reads.
+    Number of ffprobe readers, 1 to 12. Auto (0) uses up to 8 readers, limited
+    by available CPU threads. Non-interactive batches can use 12 with at least
+    16 CPU threads. Auto caps each HDD at 2 readers and all unidentified drives
+    together at 4. Use 1 for serial reads.
 
 .PARAMETER Glyphs
     Nerd (Windows Terminal default), Unicode or Ascii.
@@ -107,6 +108,7 @@ $S = @{
 function Set-InspectorTargets($Resolved) {
     $S.Targets = $Resolved
     $S.Entries = $Resolved.Entries
+    $S.Visible = $null
     $S.Reading = $S.Entries.Count
     $S.HasList = $S.Entries.Count -ne 1 -or $rootFolder
     $S.Screen = if ($S.HasList) { 'list' } else { 'file' }
@@ -315,6 +317,7 @@ function Get-RowCells($e) {
 
 function Get-CompactRows($Entry, [int]$Inner) {
     $rows = [Collections.Generic.List[string]]::new()
+    if ($null -eq $Entry) { return , $rows.ToArray() } # No matches for the current filter.
     $i = $Entry.Info
     if ($null -eq $i) { $rows.Add((Get-Reading)); return , $rows.ToArray() }
     if (-not $i.Ok) { foreach ($l in (TuiWrap (ConvertTo-TuiSafeText $i.Error) $Inner)) { $rows.Add((TuiPaint Red $l)) }; return , $rows.ToArray() }
@@ -333,7 +336,12 @@ function Get-CompactRows($Entry, [int]$Inner) {
 
 function Get-ListBody([int]$Width, [int]$Height) {
     $out = [Collections.Generic.List[string]]::new()
-    $visible = Sync-TuiSelection $S.Sel $S.Entries
+    # Search labels and keys do not change as probes finish. Cache references
+    # to the entries so updated cells are visible without refiltering the tree.
+    if ($null -eq $S.Visible -or -not [string]::Equals($S.Sel.Filter, $S.Sel.LastFilter, [StringComparison]::Ordinal)) {
+        $S.Visible = Sync-TuiSelection $S.Sel $S.Entries
+    }
+    $visible = $S.Visible
     $listLines = Get-TuiListHeight $S.Sel
     $layout = Get-TuiDetailLayout $Width $Height $listLines 0 -ListShare 0.62
     $current = Get-Entry $S.Sel.Current
@@ -399,7 +407,7 @@ function Get-Screen([int]$Width, [int]$Height) {
     $identity = if (-not $S.Entries.Count) { TuiPaint Muted 'no input' }
     elseif ($S.Screen -eq 'file') {
         $e = Get-Entry $S.Current
-        $pos = if ($S.HasList -and $S.Sel.Count) { TuiPaint Dim "  $($G.Sep)  $([Array]::IndexOf($S.Sel.Keys, $S.Current) + 1) of $($S.Sel.Count)" } else { '' }
+        $pos = if ($S.HasList -and $S.Sel.Count) { TuiPaint Dim "  $($G.Sep)  $($S.Sel.Index + 1) of $($S.Sel.Count)" } else { '' }
         "$(TuiBold Text (Safe $e.File.Name))$pos"
     } else {
         $reading = $S.Reading
@@ -459,9 +467,9 @@ function Invoke-FileKey([ConsoleKeyInfo]$Key) {
         'C' { Copy-Entry (Get-Entry $S.Current) }
         { $_ -in 'LeftArrow', 'RightArrow' } {
             if ($S.HasList -and $S.Sel.Count -gt 1) {
-                $at = [Array]::IndexOf($S.Sel.Keys, $S.Current)
-                $at = [Math]::Min([Math]::Max(0, $at + $(if ($_ -eq 'LeftArrow') { -1 } else { 1 })), $S.Sel.Count - 1)
-                $S.Current = $S.Sel.Keys[$at]; $S.Sel.Current = $S.Current; $S.FileScroll.Offset = 0
+                $step = if ($_ -eq 'LeftArrow') { -1 } else { 1 }
+                $S.Sel.Index = [Math]::Clamp($S.Sel.Index + $step, 0, $S.Sel.Count - 1)
+                $S.Current = $S.Sel.Keys[$S.Sel.Index]; $S.Sel.Current = $S.Current; $S.FileScroll.Offset = 0
             }
         }
     }
@@ -491,7 +499,7 @@ if ($PreviewScreen) {
     }
     if ($S.Entries.Count) {
         $S.Sel.Index = [Math]::Min($PreviewIndex, $S.Entries.Count - 1)
-        [void](Sync-TuiSelection $S.Sel $S.Entries)
+        $S.Visible = Sync-TuiSelection $S.Sel $S.Entries
         $S.Current = $S.Sel.Current
     }
     if ($PreviewScreen -eq 'file') { $S.Screen = 'file' } elseif ($PreviewScreen -eq 'list' -and $S.HasList) { $S.Screen = 'list' }

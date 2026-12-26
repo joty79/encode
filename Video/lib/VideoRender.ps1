@@ -133,6 +133,9 @@ function Invoke-VideoRender {
             if (-not $gpu) { throw "FFmpeg encoding failed with exit code $ffmpegExitCode." }
             Write-Host "NVDEC attempt failed ($ffmpegExitCode). Retrying with CPU decode." -ForegroundColor Yellow
             [IO.File]::Delete($stage)
+            # CPU scaling is exclusive. The owner drains other GPU work and retries
+            # this plan once, without launching a second NVDEC attempt.
+            if ($Parallel -and $Plan.CudaScale) { return [pscustomobject]@{ RetryCpuScale = $true } }
             $gpu = $false
         } while ($true)
 
@@ -150,7 +153,7 @@ function Invoke-VideoRender {
         if ($avs -and [long]$stream.nb_frames -ne $expectedFrames) {
             throw "QTGMC produced $expectedFrames frames but the MP4 contains $($stream.nb_frames)."
         }
-        if ($avs -and $Plan.HasAudio) {
+        if ($Plan.HasAudio) {
             $sound = $probe.streams | Where-Object codec_type -eq audio | Select-Object -First 1
             if (-not $sound -or [double]$sound.duration -le 0) { throw 'Missing or empty output audio.' }
         }

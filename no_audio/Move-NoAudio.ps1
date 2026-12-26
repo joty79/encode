@@ -59,11 +59,7 @@ $folderError = $null
 $Folder = $null
 $files = @()
 try {
-    # Explorer's "%V" for a drive root arrives as  D:"  (the \" became a quote): drop the quote and
-    # keep the root. A relative path is relative to PowerShell's location, not the process folder.
-    $target = $TargetDirectory.Trim().TrimEnd('"')
-    if ($target -match '^[A-Za-z]:$') { $target += '\' }
-    $Folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($target)
+    $Folder = Resolve-AudioCheckDirectory $TargetDirectory
     if (-not [IO.Directory]::Exists($Folder)) { throw "Folder not found: $Folder" }
     $files = Get-AudioCheckFiles $Folder
 } catch { $folderError = $_.Exception.Message }
@@ -83,7 +79,7 @@ if (-not $interactive -and -not $PreviewScreen) {
     $failed = 0
     # Ordinal keys: a case-sensitive folder can hold A.mp4 and a.mp4.
     $results = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
-    $scanner = Start-AudioCheckScanner $Ffprobe $MaxJobs $ProbeTimeoutSeconds
+    $scanner = Start-AudioCheckScanner $Ffprobe $MaxJobs $ProbeTimeoutSeconds -CanMove:$Move
     try {
         foreach ($file in $files) { Add-AudioCheckScan $scanner $file.FullName }
         $got = 0
@@ -100,7 +96,7 @@ if (-not $interactive -and -not $PreviewScreen) {
             'NoAudio' {
                 $line = "  $($file.Name)"
                 if ($Move) {
-                    $m = Move-AudioCheckFile $file.FullName
+                    $m = Move-AudioCheckFile $file.FullName $r
                     if ($m.Ok) { $line += "  -> moved to $($script:AudioCheckFolderName)\" } else { $line += "  -> NOT moved: $($m.Error)"; $failed++ }
                 }
                 $groups.NoAudio.Add($line)
@@ -171,6 +167,7 @@ function Get-ToMove {
 
 # ---- background reading: worker threads (lib\AudioCheck.ps1 scanner) --------------------------
 function Request-Check($Entry) {
+    $Entry.MoveError = $null
     if ($null -eq $Scanner) {  # previews: read it now, on this thread
         Set-EntryResult $Entry (Invoke-AudioCheckProbe $Ffprobe $Entry.Key $ProbeTimeoutSeconds)
         return
@@ -286,7 +283,10 @@ function Get-DetailRows($Entry, [int]$Inner) {
     switch ($r.Status) {
         'Audio' { $rows.Add((TuiBold Green "$($G.Ok) Has audio $($G.Sep) $($r.Audio.Count) track$(if ($r.Audio.Count -ne 1) { 's' })")) }
         'NoAudio' { $rows.Add((TuiBold Amber "$($G.Dot) No audio track")) }
-        default { $rows.Add((TuiBold Red "$($G.Bad) Cannot read this file")) }
+        default {
+            $reason = if ($Entry.MoveError) { 'Move failed. Press R in the list to check again.' } else { 'Cannot read this file' }
+            $rows.Add((TuiBold Red "$($G.Bad) $reason"))
+        }
     }
     if ($r.Status -ne 'Error') {
         $rows.Add('')
@@ -298,7 +298,7 @@ function Get-DetailRows($Entry, [int]$Inner) {
     $rows.Add((TuiKV 'Size' (TuiPaint Text (Format-AudioCheckSize $Entry.File.Length))))
     if ($Entry.Moved) { $rows.Add(''); $rows.Add((TuiPaint Teal "$($G.Ok) Moved to:")); Add-Wrapped $rows $Entry.Moved 'Muted' $Inner '  ' }
     if ($Entry.MoveError) { $rows.Add(''); $rows.Add((TuiPaint Red "$($G.Bad) Not moved:")); Add-Wrapped $rows $Entry.MoveError 'Text' $Inner '  ' }
-    if ($r.Error) { $rows.Add(''); $rows.Add((TuiPaint Red 'ffprobe:')); Add-Wrapped $rows $r.Error 'Text' $Inner '  ' }
+    elseif ($r.Error) { $rows.Add(''); $rows.Add((TuiPaint Red 'ffprobe:')); Add-Wrapped $rows $r.Error 'Text' $Inner '  ' }
     if ($r.Warning) { $rows.Add(''); $rows.Add((TuiPaint Amber "$($G.Warn) ffprobe warnings:")); Add-Wrapped $rows $r.Warning 'Muted' $Inner '  ' }
     , $rows.ToArray()
 }
@@ -410,11 +410,18 @@ function Get-Screen([int]$Width, [int]$Height) {
 function Invoke-MoveNoAudio {
     $moved = 0; $failed = 0
     foreach ($e in (Get-ToMove)) {
-        $m = Move-AudioCheckFile $e.Key
+        $m = Move-AudioCheckFile $e.Key $e.Result
         $e.Item.Cells = $null
-        if ($m.Ok) { $e.Moved = $m.Destination; $e.MoveError = $null; $moved++ } else { $e.MoveError = $m.Error; $failed++ }
+        if ($m.Ok) { $e.Moved = $m.Destination; $e.MoveError = $null; $moved++ }
+        else {
+            # Never offer a failed move again against the previous silent result.
+            # R checks the current file and captures a fresh identity if still silent.
+            Set-EntryResult $e (ConvertTo-AudioCheckResult -1 '' $m.Error)
+            $e.MoveError = $m.Error
+            $failed++
+        }
     }
-    if ($failed) { Show-Toast "Moved $moved, $failed not moved (see the details)." } else { Show-Toast "$($G.Ok) Moved $moved file$(if ($moved -ne 1) { 's' }) to $($script:AudioCheckFolderName)\" }
+    if ($failed) { Show-Toast "Moved $moved, $failed not moved. R checks errors again." } else { Show-Toast "$($G.Ok) Moved $moved file$(if ($moved -ne 1) { 's' }) to $($script:AudioCheckFolderName)\" }
 }
 
 function Copy-Names {

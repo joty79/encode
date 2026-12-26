@@ -22,6 +22,31 @@ function Get-Plain([string]$Line) { $Line -replace "`e\[[0-9;?]*[A-Za-z]", '' -r
 $ff = (Get-Command ffmpeg).Source; $fp = (Get-Command ffprobe).Source
 
 New-Item -ItemType Directory -Path $OutputDirectory | Out-Null
+# Use only a synthetic payload for the inventory tests, including exclusions.
+$payload = Join-Path $OutputDirectory 'fixture'
+$subdir = [IO.Directory]::CreateDirectory((Join-Path $payload 'Sub')).FullName
+$settingsDir = [IO.Directory]::CreateDirectory((Join-Path $payload 'settings')).FullName
+foreach ($number in 0..15) {
+    [IO.File]::WriteAllText((Join-Path $subdir "δοκιμή [$number].dat"), "payload $number")
+}
+[IO.File]::WriteAllText((Join-Path $settingsDir 'skip.txt'), 'excluded')
+[IO.File]::WriteAllText((Join-Path $payload 'runtime-manifest.json'), '{}')
+$serial = Get-RemuxInventory $payload 1
+$parallel = Get-RemuxInventory $payload 4
+Assert-That ($parallel.Count -eq 16 -and (Test-RemuxInventoryEqual $serial $parallel)) 'Every payload digest matches serial mode and exclusions are preserved'
+Assert-That ((Get-RemuxInventoryDigest $serial) -ceq (Get-RemuxInventoryDigest $parallel)) 'Hash completion order does not affect the published build digest'
+$one = Join-Path $subdir 'δοκιμή [0].dat'
+$mtime = [IO.File]::GetLastWriteTimeUtc($one)
+[IO.File]::WriteAllText($one, 'payload X')
+[IO.File]::SetLastWriteTimeUtc($one, $mtime)
+Assert-That (-not (Test-RemuxInventoryEqual $serial (Get-RemuxInventory $payload 4))) 'A same-size change with matching timestamp invalidates the inventory'
+$exclusive = [IO.File]::Open($one, 'Open', 'Read', 'None')
+try {
+    $rejected = $false
+    try { $null = Get-RemuxInventory $payload 4 2>$null } catch { $rejected = $true }
+    Assert-That $rejected 'An unreadable file must fail the inventory'
+} finally { $exclusive.Dispose() }
+
 Write-Host "Artifacts: $OutputDirectory"
 $srt = Join-Path $OutputDirectory 'c.srt'; "1`n00:00:00,000 --> 00:00:01,000`nHi" | Set-Content $srt
 $mkv = Join-Path $OutputDirectory 'multi track [1] & ''x''.mkv'

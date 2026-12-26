@@ -46,29 +46,57 @@ function Stop-MediaInfoDiscovery($Discovery) {
     } finally { $Discovery.PS.Dispose() }
 }
 
-function Get-MediaInfoDriveLimit([IO.FileInfo[]]$Files) {
-    # Use the slowest source for a mixed list. Fallback for network or unknown media is 4.
-    $limit = 12
+function Get-MediaInfoDrivePlan([IO.FileInfo[]]$Files) {
+    $storage = [IO.Path]::Combine($PSScriptRoot, '..\..\..\lib\MediaStorage.ps1')
+    if (-not [IO.File]::Exists($storage)) { return @{ Limit = 4; Mixed = $null } }
+    . $storage
     $roots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($file in $Files) { [void]$roots.Add([IO.Path]::GetPathRoot($file.FullName)) }
-    $storage = @{ Namespace = 'root\Microsoft\Windows\Storage'; OperationTimeoutSec = 2; ErrorAction = 'Stop' }
-    try {
-        $disks = @{}
-        foreach ($disk in (Get-CimInstance @storage -ClassName MSFT_PhysicalDisk -Property DeviceId, MediaType)) {
-            $disks[[string]$disk.DeviceId] = [int]$disk.MediaType
+    $map = Get-MediaStorageMap -Roots $roots
+    $limits = @{ HDD = 2; SSD = 12; Unknown = 4 }
+    if ($map.Count -eq 1) {
+        return @{ Limit = $limits[[string]$map.Values.Kind]; Mixed = $null }
+    }
+    $byDisk = @{}
+    $byRoot = @{}
+    $capacity = 0
+    foreach ($rootPath in $roots) {
+        $device = $map[$rootPath]
+        if (-not $byDisk.ContainsKey($device.Key)) {
+            $limit = $limits[$device.Kind]
+            $capacity += $limit
+            $byDisk[$device.Key] = @{ Limit = $limit; Busy = 0; Pending = [Collections.Generic.Queue[int]]::new() }
         }
-        foreach ($partition in (Get-CimInstance @storage -ClassName MSFT_Partition -Property DriveLetter, DiskNumber)) {
-            if ($partition.DriveLetter -and $roots.Remove("$($partition.DriveLetter):\")) {
-                switch ($disks[[string]$partition.DiskNumber]) {
-                    3 { return 2 } # HDD
-                    4 { }          # SSD
-                    default { $limit = 4 }
-                }
+        $byRoot[$rootPath] = $byDisk[$device.Key]
+    }
+    # One physical disk or SSDs only: keep the original sequential cursor.
+    $plan = @{ Limit = [Math]::Min(12, $capacity); Mixed = $null }
+    if ($byDisk.Count -le 1 -or $capacity -eq 12 * $byDisk.Count) { return $plan }
+
+    $byIndex = [object[]]::new($Files.Count)
+    for ($i = 0; $i -lt $Files.Count; $i++) {
+        $device = $byRoot[[IO.Path]::GetPathRoot($Files[$i].FullName)]
+        $device.Pending.Enqueue($i)
+        $byIndex[$i] = $device
+    }
+    $plan.Mixed = @{ Disks = @($byDisk.Values); Next = 0; ByIndex = $byIndex }
+    $plan
+}
+
+function Set-MediaInfoDrivePlan($Scan, $Files) {
+    $queue = $Scan.Queue
+    $plan = Get-MediaInfoDrivePlan $Files
+    $Scan.Limit = [Math]::Min($Scan.Limit, $plan.Limit)
+    if ($plan.Mixed) {
+        # Account for the first two probes before releasing the other workers.
+        [Threading.Monitor]::Enter($queue.SyncRoot)
+        try {
+            foreach ($started in $queue.First) {
+                if ($started -ge 0) { $plan.Mixed.ByIndex[$started].Busy++ }
             }
-        }
-        if ($roots.Count) { return 4 }
-        $limit
-    } catch { 4 }
+            $queue.Mixed = $plan.Mixed
+        } finally { [Threading.Monitor]::Exit($queue.SyncRoot) }
+    }
 }
 
 function Start-MediaInfoScan([string]$Ffprobe, [IO.FileInfo[]]$Files, [ValidateRange(0, 12)][int]$Jobs = 0,
@@ -85,7 +113,10 @@ function Start-MediaInfoScan([string]$Ffprobe, [IO.FileInfo[]]$Files, [ValidateR
         Cancel = [Threading.CancellationTokenSource]::new()
         Active = [Collections.Concurrent.ConcurrentDictionary[int, object]]::new()
         Results = [Collections.Concurrent.ConcurrentQueue[object]]::new()
-        Queue = [hashtable]::Synchronized(@{ Next = 0; Focus = $Focus; Taken = [bool[]]::new($Files.Count) })
+        Queue = [hashtable]::Synchronized(@{
+            Next = 0; Focus = $Focus; Taken = [bool[]]::new($Files.Count)
+            First = @(-1, -1); Mixed = $null
+        })
         Remaining = $Files.Count
         Limit = $max
         Ready = [Threading.ManualResetEventSlim]::new($Jobs -gt 0 -or $max -le 2)
@@ -94,13 +125,14 @@ function Start-MediaInfoScan([string]$Ffprobe, [IO.FileInfo[]]$Files, [ValidateR
         param($Scan, $Number, $Library, $ScanLibrary, $Ffprobe, $Files, $Timeout)
         $ErrorActionPreference = 'Stop'
         . $Library
+        $queue = $Scan.Queue
         # In Auto, two readers can start immediately, including on an HDD. The third
         # determines whether to use more. Never block the UI on a storage query.
         if ($Number -ge 2 -and -not $Scan.Ready.IsSet) {
             if ($Number -eq 2) {
                 try {
                     . $ScanLibrary
-                    $Scan.Limit = [Math]::Min($Scan.Limit, (Get-MediaInfoDriveLimit $Files))
+                    Set-MediaInfoDrivePlan $Scan $Files
                 }
                 finally { $Scan.Ready.Set() }
             } else {
@@ -108,18 +140,40 @@ function Start-MediaInfoScan([string]$Ffprobe, [IO.FileInfo[]]$Files, [ValidateR
             }
         }
         if ($Number -ge $Scan.Limit) { return }
-        $queue = $Scan.Queue
+        $index = -1
         while (-not $Scan.Cancel.IsCancellationRequested) {
             # Claim one index under the lock. A new selection jumps ahead on the next
             # free slot. The cursor skips indices already read via that shortcut.
             [Threading.Monitor]::Enter($queue.SyncRoot)
             try {
-                $index = $queue.Focus
-                if ($index -lt 0 -or $queue.Taken[$index]) {
-                    while ($queue.Next -lt $Files.Count -and $queue.Taken[$queue.Next]) { $queue.Next++ }
-                    if ($queue.Next -ge $Files.Count) { return }
-                    $index = $queue.Next
-                    $queue.Next++
+                $mixed = $queue.Mixed
+                if ($mixed) {
+                    if ($index -ge 0) { $mixed.ByIndex[$index].Busy-- }
+                    $index = $queue.Focus
+                    if ($index -lt 0 -or $queue.Taken[$index] -or $mixed.ByIndex[$index].Busy -ge $mixed.ByIndex[$index].Limit) {
+                        # Visit disks in turn so a large first folder cannot starve the others.
+                        $index = -1
+                        for ($n = 0; $n -lt $mixed.Disks.Count; $n++) {
+                            $disk = $mixed.Disks[$mixed.Next]
+                            $mixed.Next = ($mixed.Next + 1) % $mixed.Disks.Count
+                            if ($disk.Busy -ge $disk.Limit) { continue }
+                            $pending = $disk.Pending
+                            while ($pending.Count -and $queue.Taken[$pending.Peek()]) { [void]$pending.Dequeue() }
+                            if ($pending.Count) { $index = $pending.Dequeue(); break }
+                        }
+                        # Each busy worker will take the next file when it releases its slot.
+                        if ($index -lt 0) { return }
+                    }
+                    $mixed.ByIndex[$index].Busy++
+                } else {
+                    $index = $queue.Focus
+                    if ($index -lt 0 -or $queue.Taken[$index]) {
+                        while ($queue.Next -lt $Files.Count -and $queue.Taken[$queue.Next]) { $queue.Next++ }
+                        if ($queue.Next -ge $Files.Count) { return }
+                        $index = $queue.Next
+                        $queue.Next++
+                    }
+                    if ($Number -lt 2) { $queue.First[$Number] = $index }
                 }
                 $queue.Taken[$index] = $true
             } finally { [Threading.Monitor]::Exit($queue.SyncRoot) }

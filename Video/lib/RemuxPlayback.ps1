@@ -199,7 +199,10 @@ function Stop-PlaybackRemux([hashtable]$Job) {
 # Waits for the job (automation and tests). Returns the job.
 function Invoke-PlaybackRemux([hashtable]$Plan, [bool]$ConvertAudio, [string]$Ffmpeg, [string]$Ffprobe, [scriptblock]$OnProgress) {
     $job = Start-PlaybackRemux $Plan $ConvertAudio $Ffmpeg $Ffprobe
-    while (Update-PlaybackRemux $job) { if ($OnProgress) { & $OnProgress $job.Stage $job.Percent }; Start-Sleep -Milliseconds 150 }
+    while (Update-PlaybackRemux $job) {
+        if ($OnProgress) { & $OnProgress $job.Stage $job.Percent }
+        [void]$job.Proc.Process.WaitForExit(150)
+    }
     if (Test-Path -LiteralPath $job.Progress) { Remove-Item -LiteralPath $job.Progress -Force -ErrorAction SilentlyContinue }
     $job
 }

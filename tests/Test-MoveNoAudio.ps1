@@ -46,26 +46,13 @@ try {
     Check ((Format-AudioCheckDuration 3725) -eq '1:02:05' -and (Format-AudioCheckDuration 65) -eq '1:05') 'duration format'
     Check ((Format-AudioCheckSize 1536) -eq '2 KB' -and (Format-AudioCheckSize (5MB)) -eq '5.0 MB') 'size format (invariant)'
 
-    # ---- move safety --------------------------------------------------------------------------
-    $mv = Join-Path $root 'move'
-    New-Item -ItemType Directory -Force $mv | Out-Null
-    $src = Join-Path $mv 'clip [1].mp4'
-    Set-Content -LiteralPath $src -Value 'source' -NoNewline
-    $m = Move-AudioCheckFile $src
-    Check ($m.Ok -and -not (Test-Path -LiteralPath $src) -and (Get-Content -LiteralPath $m.Destination -Raw) -eq 'source') 'move into no_audio (wildcard characters in name)'
-    Set-Content -LiteralPath $src -Value 'second' -NoNewline
-    $m = Move-AudioCheckFile $src
-    Check (-not $m.Ok -and $m.Error -like 'Already exists*' -and (Test-Path -LiteralPath $src)) 'collision refused, source kept'
-    Check ((Get-Content -LiteralPath (Join-Path $mv 'no_audio\clip [1].mp4') -Raw) -eq 'source') 'existing destination unchanged'
-    $m = Move-AudioCheckFile (Join-Path $mv 'gone.mp4')
-    Check (-not $m.Ok -and $m.Error -like '*no longer there*') 'missing source reported'
-
     # ---- whole script with a fake ffprobe -----------------------------------------------------
     $shim = Join-Path $root 'shim'
     $emptyPath = Join-Path $root 'empty-path'
     New-Item -ItemType Directory -Force $shim, $emptyPath | Out-Null
     Set-Content -LiteralPath (Join-Path $shim 'ffprobe.cmd') -Encoding Ascii -Value @'
 @echo off
+if "%FFPROBE_TEST_MODE%"=="slow" ( "%CHECKAUDIO_TEST_HOST%" -NoProfile -Command "Start-Sleep -Seconds 30" & exit /b 4 )
 if "%FFPROBE_TEST_MODE%"=="nonzero" ( echo synthetic probe failure 1>&2 & exit /b 23 )
 if "%FFPROBE_TEST_MODE%"=="invalid" ( echo video & exit /b 0 )
 set DEEP=0
@@ -77,6 +64,84 @@ if "%FFPROBE_TEST_MODE%%DEEP%"=="deepfail0" ( type "%~dp0noaudio.json" & exit /b
 type "%~dp0%FFPROBE_TEST_MODE%.json"
 '@
     foreach ($p in @(@('audio', $audioJson), @('noaudio', $noAudioJson), @('ts', $tsJson))) { Set-Content -LiteralPath (Join-Path $shim "$($p[0]).json") -Value $p[1] -Encoding Ascii }
+
+    # ---- move safety --------------------------------------------------------------------------
+    $mv = Join-Path $root 'move'
+    New-Item -ItemType Directory -Force $mv | Out-Null
+    $src = Join-Path $mv 'clip [1].mp4'
+    $fake = Join-Path $shim 'ffprobe.cmd'
+    $env:FFPROBE_TEST_MODE = 'noaudio'
+    Set-Content -LiteralPath $src -Value 'source' -NoNewline
+    $checked = Invoke-AudioCheckProbe $fake $src
+    if ($checked.Status -ne 'NoAudio') { throw $checked.Error }
+    Check (-not (Move-AudioCheckFile $src).Ok) 'move requires a verified result'
+    Check (-not (Move-AudioCheckFile $src (Invoke-AudioCheckProbe $fake $src -CanMove:$false)).Ok) 'report-only result cannot move'
+    $m = Move-AudioCheckFile $src $checked
+    if (-not $m.Ok) { throw $m.Error }
+    Check ($m.Ok -and -not (Test-Path -LiteralPath $src) -and (Get-Content -LiteralPath $m.Destination -Raw) -eq 'source') 'move into no_audio (wildcard characters in name)'
+    Set-Content -LiteralPath $src -Value 'second' -NoNewline
+    $m = Move-AudioCheckFile $src (Invoke-AudioCheckProbe $fake $src)
+    Check (-not $m.Ok -and $m.Error -like 'Already exists*' -and (Test-Path -LiteralPath $src)) 'collision refused, source kept'
+    Check ((Get-Content -LiteralPath (Join-Path $mv 'no_audio\clip [1].mp4') -Raw) -eq 'source') 'existing destination unchanged'
+    $m = Move-AudioCheckFile (Join-Path $mv 'gone.mp4') $checked
+    Check (-not $m.Ok -and $m.Error -like '*no longer there*') 'missing source reported'
+
+    $src = Join-Path $mv 'αλλαγή.mp4'
+    $dst = Join-Path $mv 'no_audio\αλλαγή.mp4'
+    [IO.File]::WriteAllText($src, 'silent')
+    $stamp = [IO.File]::GetLastWriteTimeUtc($src)
+    $checked = Invoke-AudioCheckProbe $fake $src
+    [IO.File]::Move($src, (Join-Path $mv 'old.mp4'))
+    [IO.File]::WriteAllText($src, 'sound!')
+    [IO.File]::SetLastWriteTimeUtc($src, $stamp)
+    $m = Move-AudioCheckFile $src $checked
+    Check (-not $m.Ok -and $m.Error -match 'changed' -and [IO.File]::ReadAllText($src) -eq 'sound!' -and -not [IO.File]::Exists($dst)) 'same-size replacement with restored mtime stays put'
+    $checked = Invoke-AudioCheckProbe $fake $src
+    [IO.File]::WriteAllText($src, 'edited')
+    [IO.File]::SetLastWriteTimeUtc($src, $stamp)
+    $m = Move-AudioCheckFile $src $checked
+    Check (-not $m.Ok -and $m.Error -match 'changed' -and [IO.File]::Exists($src) -and -not [IO.File]::Exists($dst)) 'in-place change with restored mtime requires rescan'
+    $checked = Invoke-AudioCheckProbe $fake $src
+    $writer = [IO.File]::OpenHandle($src, 'Open', 'Write', 'ReadWrite,Delete')
+    try {
+        Check ((Invoke-AudioCheckProbe $fake $src).Status -eq 'Error') 'active writer prevents verified silent status'
+        Check (-not (Move-AudioCheckFile $src $checked).Ok -and [IO.File]::Exists($src)) 'active writer prevents a move'
+    } finally { $writer.Dispose() }
+    $m = Move-AudioCheckFile $src (Invoke-AudioCheckProbe $fake $src)
+    Check ($m.Ok -and [IO.File]::ReadAllText($dst) -eq 'edited') 'fresh check permits moving unchanged Unicode source'
+
+    # Idle workers must wake for a retry, and stop quickly both idle and in a child process.
+    $scanner = Start-AudioCheckScanner $fake 4
+    try {
+        foreach ($mode in 'noaudio','late') {
+            $env:FFPROBE_TEST_MODE = $mode
+            Add-AudioCheckScan $scanner $dst
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $scanner.Done.Count -and $wait.Elapsed.TotalSeconds -lt 8) { Start-Sleep -Milliseconds 10 }
+            $batch = Receive-AudioCheckResults $scanner
+            $expected = if ($mode -eq 'late') { 'Audio' } else { 'NoAudio' }
+            Check ($batch.Count -eq 1 -and $batch[0].Result.Status -eq $expected) "worker wakes and deep checks $mode"
+        }
+    } finally {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        Stop-AudioCheckScanner $scanner
+    }
+    Check ($wait.Elapsed.TotalSeconds -lt 2 -and -not (Test-AudioCheckScannerAlive $scanner)) 'idle shutdown wakes every worker'
+    $previousHost = $env:CHECKAUDIO_TEST_HOST
+    $env:CHECKAUDIO_TEST_HOST = Join-Path $PSHOME 'pwsh.exe'
+    $env:FFPROBE_TEST_MODE = 'slow'
+    $scanner = Start-AudioCheckScanner $fake 1
+    try {
+        Add-AudioCheckScan $scanner $dst
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $scanner.Track.Count -and $wait.Elapsed.TotalSeconds -lt 5) { Start-Sleep -Milliseconds 10 }
+        Check ($scanner.Track.Count -eq 1) 'slow child started before cancellation'
+    } finally {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        Stop-AudioCheckScanner $scanner
+        $env:CHECKAUDIO_TEST_HOST = $previousHost
+    }
+    Check ($wait.Elapsed.TotalSeconds -lt 3 -and -not $scanner.Track.Count -and -not $scanner.Done.Count) 'active cancellation closes the probe and does not publish'
 
     function Invoke-Case([string]$Name, [string]$Mode, [switch]$Move, [switch]$Collision) {
         $dir = Join-Path $root $Name
@@ -116,8 +181,8 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
     $env:PATH = $originalPath
     Check ($out -match [regex]::Escape("Check Audio: $rel\sub (1 video file)")) 'relative folder resolves against the current location'
     $drive = $root.Substring(0, 2)
-    $out = (& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory "$drive`"" -NonInteractive -Jobs 1 2>&1 | ForEach-Object { "$_" }) -join "`n"
-    Check ($out -match [regex]::Escape("Check Audio: $drive\ (")) 'drive root passed as  X:"  (Explorer %V) checks the root'
+    # Exercise normalization without enumerating any real drive root.
+    Check ((Resolve-AudioCheckDirectory "$drive`"") -eq "$drive\") 'drive root passed as X:" (Explorer %V) resolves to the root'
     $c = Invoke-Case 'ts' 'ts' -Move
     Check ($c.Code -eq 0 -and $c.Source -and $c.Out -match 'With audio \(1\)') 'ts program streams: audio'
     $c = Invoke-Case 'report' 'noaudio'
@@ -161,6 +226,14 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
     $o = @(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory $dir -PreviewScreen scan -Glyphs Unicode -Jobs 2)
     $t = Plain $o
     Check ($o[0] -match '^SCAN 1 files, 1 at a time' -and $t -match '3 No audio 1' -and $t -match 'all checked') 'worker count is capped at the number of files'
+    $collision = Join-Path $dir 'no_audio\again.mp4'
+    [IO.File]::WriteAllText($collision, 'keep')
+    $t = Plain (Preview 'D3,m,Enter,D4')
+    Check ($t -match '4 Errors 1' -and $t -match '3 No audio 0' -and $t -match 'not moved') 'Failed move discards the old silent result'
+    $t = Plain (Preview 'D3,m,Enter,r,D3')
+    Check ($t -match '4 Errors 0' -and $t -match '3 No audio 1' -and $t -notmatch 'not moved' -and
+        [IO.File]::ReadAllText($collision) -eq 'keep') 'R rescans failed moves and clears stale errors without overwriting'
+    [IO.File]::Delete($collision)
     $t = Plain (Preview 'D3,m,Enter')
     Check ($t -match 'Moved 1 file' -and -not (Test-Path -LiteralPath (Join-Path $dir 'again.mp4')) -and (Test-Path -LiteralPath (Join-Path $dir 'no_audio\again.mp4'))) 'Enter moves after the confirmation'
     $env:PATH = $originalPath
@@ -201,7 +274,11 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
 } finally {
     $env:PATH = $originalPath
     $env:FFPROBE_TEST_MODE = $originalMode
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    $sandbox = [IO.DirectoryInfo]::new($root)
+    if ($sandbox.Exists -and $sandbox.Name -match '^CheckAudioTest-[0-9a-f]{32}$' -and
+        $sandbox.Parent.FullName.TrimEnd('\') -eq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')) {
+        Remove-Item -LiteralPath $sandbox.FullName -Recurse -Force
+    }
 }
 
 Write-Host "Check Audio: $pass passed, $fail failed"
