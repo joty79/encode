@@ -55,11 +55,11 @@ $ErrorActionPreference = 'Stop'
 $ffprobeCommand = Get-Command ffprobe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $Ffprobe = if ($ffprobeCommand) { $ffprobeCommand.Source } else { $null }
 if (-not $Paths) { $Paths = @() }
-$targets = Resolve-MediaInfoTargets $Paths
 
 # ---- non-interactive: plain text, optional JSON, honest exit code -------------------------
 $interactive = -not $NonInteractive -and -not $JsonPath -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
 if (-not $interactive -and -not $PreviewScreen) {
+    $targets = Resolve-MediaInfoTargets $Paths
     $failed = $targets.Failures.Count
     foreach ($f in $targets.Failures) { Write-Warning "$($f.Path): $($f.Error)" }
     if (-not $Paths.Count) { Write-Warning 'No file or folder was given.'; $failed++ }
@@ -90,28 +90,38 @@ Initialize-TuiGlyphs -Mode $Glyphs
 $G = $TuiGlyph
 $Dash = if ((Get-TuiGlyphMode) -eq 'Ascii') { '-' } else { '—' }
 
-# Folder given: list names relative to it; otherwise just file names.
+# A single folder uses relative labels and stays in list view even with just one file.
 $rootFolder = if ($Paths.Count -eq 1 -and [IO.Directory]::Exists($Paths[0])) { [IO.Path]::GetFullPath($Paths[0]).TrimEnd('\') } else { $null }
-# Index keys preserve distinct input occurrences, including repeated paths.
-$entries = @(for ($n = 0; $n -lt $targets.Files.Count; $n++) {
-        $file = $targets.Files[$n]
-        $label = if ($rootFolder -and $file.FullName.StartsWith($rootFolder + '\', [StringComparison]::OrdinalIgnoreCase)) { $file.FullName.Substring($rootFolder.Length + 1) } else { $file.Name }
-        @{ Key = [string]$n; File = $file; Search = $label; Info = $null; Cells = $null }
-    })
-
+$discover = [bool]$rootFolder
+if (-not $PreviewScreen -and $Paths.Count -gt 1) {
+    foreach ($path in $Paths) { if ([IO.Directory]::Exists($path)) { $discover = $true; break } }
+}
 $S = @{
-    Screen = $(if ($entries.Count -eq 1 -and -not $rootFolder) { 'file' } else { 'list' })
-    HasList = -not ($entries.Count -eq 1 -and -not $rootFolder)
-    Current = $(if ($entries.Count) { $entries[0].Key } else { $null })
-    Reading = $entries.Count; Failed = 0; Scanner = $null; Rendered = $false
+    Entries = @(); Targets = $null; Discovery = $null
+    Reading = 0; Failed = 0; Scanner = $null; Rendered = $false
     Sel = (New-TuiSelection); ListScroll = (New-TuiScroll); FileScroll = (New-TuiScroll)
     Toast = $null; ToastUntil = [datetime]::MinValue
-    Title = $(if ($rootFolder) { Split-Path $rootFolder -Leaf } elseif ($entries.Count -gt 1) { "$($entries.Count) files" } else { '' })
 }
-if (-not $S.Title -and $rootFolder) { $S.Title = $rootFolder }
+
+function Set-InspectorTargets($Resolved) {
+    $S.Targets = $Resolved
+    $S.Entries = $Resolved.Entries
+    $S.Reading = $S.Entries.Count
+    $S.HasList = $S.Entries.Count -ne 1 -or $rootFolder
+    $S.Screen = if ($S.HasList) { 'list' } else { 'file' }
+    $S.Current = if ($S.Entries.Count) { $S.Entries[0].Key } else { $null }
+    $S.Title = if ($rootFolder) { Split-Path $rootFolder -Leaf } elseif ($S.Entries.Count -gt 1) { "$($S.Entries.Count) files" } else { '' }
+    if (-not $S.Title -and $rootFolder) { $S.Title = $rootFolder }
+}
+
+if ($PreviewScreen -or -not $discover) {
+    $resolved = Resolve-MediaInfoTargets $Paths
+    $resolved.Entries = New-MediaInfoEntries $resolved.Files $rootFolder
+    Set-InspectorTargets $resolved
+}
 
 function Show-Toast([string]$Text) { $S.Toast = $Text; $S.ToastUntil = [datetime]::Now.AddSeconds(4) }
-function Get-Entry([string]$Key) { if ($Key) { $entries[[int]$Key] } }
+function Get-Entry([string]$Key) { if ($Key) { $S.Entries[[int]$Key] } }
 
 # ---- background reading: a few ffprobe processes, the file in view first -----------------
 function Complete-Entry($Entry, $Info) {
@@ -122,16 +132,25 @@ function Complete-Entry($Entry, $Info) {
 }
 
 function Update-Probes {
+    if ($S.Discovery) {
+        if (-not $S.Discovery.Handle.IsCompleted) { return $false }
+        $result = $S.Discovery.PS.EndInvoke($S.Discovery.Handle)
+        if ($S.Discovery.PS.HadErrors) { throw $S.Discovery.PS.Streams.Error[0] }
+        Set-InspectorTargets $result[0]
+        Stop-MediaInfoDiscovery $S.Discovery
+        $S.Discovery = $null
+        return $true
+    }
     if (-not $S.Reading -or -not $S.Rendered) { return $false }
     $focus = if ($S.Screen -eq 'file') { $S.Current } else { $S.Sel.Current }
     if (-not $S.Scanner) {
-        $S.Scanner = Start-MediaInfoScan $Ffprobe $targets.Files $Jobs -Focus ([int]$focus)
+        $S.Scanner = Start-MediaInfoScan $Ffprobe $S.Targets.Files $Jobs -Focus ([int]$focus)
     } else {
         $S.Scanner.Queue.Focus = if ($focus) { [int]$focus } else { -1 }
     }
     $changed = $false
     foreach ($done in (Receive-MediaInfoResults $S.Scanner)) {
-        Complete-Entry $entries[$done.Index] $done.Info
+        Complete-Entry $S.Entries[$done.Index] $done.Info
         $changed = $true
     }
     if (-not $S.Reading) { Stop-Probes }
@@ -139,6 +158,7 @@ function Update-Probes {
 }
 
 function Stop-Probes {
+    if ($S.Discovery) { Stop-MediaInfoDiscovery $S.Discovery; $S.Discovery = $null }
     if ($S.Scanner) { Stop-MediaInfoScan $S.Scanner; $S.Scanner = $null }
 }
 
@@ -312,7 +332,7 @@ function Get-CompactRows($Entry, [int]$Inner) {
 
 function Get-ListBody([int]$Width, [int]$Height) {
     $out = [Collections.Generic.List[string]]::new()
-    $visible = Sync-TuiSelection $S.Sel $entries
+    $visible = Sync-TuiSelection $S.Sel $S.Entries
     $listLines = Get-TuiListHeight $S.Sel
     $layout = Get-TuiDetailLayout $Width $Height $listLines 0 -ListShare 0.62
     $current = Get-Entry $S.Sel.Current
@@ -345,7 +365,7 @@ function Get-EmptyBody([int]$Width) {
     $out.Add((TuiBanner Red "  $($G.Bad)  NOTHING TO SHOW" $Width))
     $out.Add('')
     if (-not $Paths.Count) { $out.Add((TuiPaint Text 'No file or folder was given.')) }
-    foreach ($f in $targets.Failures) {
+    foreach ($f in $S.Targets.Failures) {
         foreach ($l in (TuiWrap (Safe "$($f.Path): $($f.Error)") $Width)) { $out.Add((TuiPaint Text $l)) }
     }
     , $out.ToArray()
@@ -353,7 +373,7 @@ function Get-EmptyBody([int]$Width) {
 
 # ---- frame ----------------------------------------------------------------------------------
 function Get-Chips {
-    if (-not $entries.Count) { return , @((TuiChip 'Q' 'Quit' 'Red')) }
+    if (-not $S.Entries.Count) { return , @((TuiChip 'Q' 'Quit' 'Red')) }
     if ($S.Screen -eq 'list') {
         if ($S.Sel.Editing) { return , @((TuiChip "$($G.Up)$($G.Down)" 'Select' 'Violet'), (TuiChip 'Enter' 'Keep filter' 'Teal'), (TuiChip 'Esc' 'Clear filter' 'Red')) }
         $chips = @((TuiChip "$($G.Up)$($G.Down)" 'Select' 'Violet'), (TuiChip 'Enter' 'Details' 'Green'), (TuiChip 'F' 'Filter' 'Blue'), (TuiChip 'C' 'Copy' 'Teal'))
@@ -367,8 +387,15 @@ function Get-Chips {
 }
 
 function Get-Screen([int]$Width, [int]$Height) {
+    if ($S.Discovery) {
+        $progress = $S.Discovery.Progress
+        $header = @((TuiGradient "  $($G.Video)  MEDIA INFO" $Width), '', (TuiPaint Violet "  $(TuiSpinner) Finding media files"))
+        $body = @((TuiPaint Text "Files found  $($progress.Found)    Folders checked  $($progress.Folders)"))
+        $chips = @((TuiChip 'Q' 'Cancel' 'Red'))
+        return New-TuiFrame -Width $Width -Height $Height -Header $header -Body $body -Chips $chips -Scroll $S.FileScroll
+    }
     $S.Rendered = $true
-    $identity = if (-not $entries.Count) { TuiPaint Muted 'no input' }
+    $identity = if (-not $S.Entries.Count) { TuiPaint Muted 'no input' }
     elseif ($S.Screen -eq 'file') {
         $e = Get-Entry $S.Current
         $pos = if ($S.HasList -and $S.Sel.Count) { TuiPaint Dim "  $($G.Sep)  $([Array]::IndexOf($S.Sel.Keys, $S.Current) + 1) of $($S.Sel.Count)" } else { '' }
@@ -376,15 +403,16 @@ function Get-Screen([int]$Width, [int]$Height) {
     } else {
         $reading = $S.Reading
         $failed = $S.Failed
-        $text = "$(TuiBold Text (Safe $S.Title))$(TuiPaint Dim "  $($G.Sep)  $($entries.Count) file$(if ($entries.Count -ne 1) { 's' })")"
+        $text = "$(TuiBold Text (Safe $S.Title))$(TuiPaint Dim "  $($G.Sep)  $($S.Entries.Count) file$(if ($S.Entries.Count -ne 1) { 's' })")"
         if ($reading) { $text += TuiPaint Violet "  $($G.Sep)  $(TuiSpinner) reading $reading" }
         if ($failed) { $text += TuiPaint Red "  $($G.Sep)  $failed unreadable" }
+        if ($S.Targets.Failures.Count) { $text += TuiPaint Red "  $($G.Sep)  $($S.Targets.Failures.Count) skipped" }
         $text
     }
     $header = @((TuiGradient "  $($G.Video)  MEDIA INFO" $Width), (TuiFit " $identity" $Width), '')
     $chips = Get-Chips
     $status = if ($S.Toast -and [datetime]::Now -lt $S.ToastUntil) { TuiPaint Teal $S.Toast } else { '' }
-    if (-not $entries.Count) {
+    if (-not $S.Entries.Count) {
         return New-TuiFrame -Width $Width -Height $Height -Header $header -Body (Get-EmptyBody ($Width - 4)) -Chips $chips -Status $status -Scroll $S.FileScroll
     }
     if ($S.Screen -eq 'list') {
@@ -441,7 +469,7 @@ function Invoke-FileKey([ConsoleKeyInfo]$Key) {
 
 # Returns $false to leave the program.
 function Invoke-Key([ConsoleKeyInfo]$Key) {
-    if (-not $entries.Count) { if ($Key.Key -eq 'Escape') { Show-Toast 'Q quits.'; return $true }; return -not (Test-Quit $Key) }
+    if (-not $S.Entries.Count) { if ($Key.Key -eq 'Escape') { Show-Toast 'Q quits.'; return $true }; return -not (Test-Quit $Key) }
     if ($S.Screen -eq 'list') { return Invoke-ListKey $Key }
     Invoke-FileKey $Key
 }
@@ -458,11 +486,11 @@ function ConvertTo-PreviewKey([string]$Name) {
 if ($PreviewScreen) {
     if ($PreviewScreen -ne 'loading') {
         $index = 0
-        Read-MediaInfoBatch $Ffprobe $targets.Files $Jobs | ForEach-Object { Complete-Entry $entries[$index] $_; $index++ }
+        Read-MediaInfoBatch $Ffprobe $S.Targets.Files $Jobs | ForEach-Object { Complete-Entry $S.Entries[$index] $_; $index++ }
     }
-    if ($entries.Count) {
-        $S.Sel.Index = [Math]::Min($PreviewIndex, $entries.Count - 1)
-        [void](Sync-TuiSelection $S.Sel $entries)
+    if ($S.Entries.Count) {
+        $S.Sel.Index = [Math]::Min($PreviewIndex, $S.Entries.Count - 1)
+        [void](Sync-TuiSelection $S.Sel $S.Entries)
         $S.Current = $S.Sel.Current
     }
     if ($PreviewScreen -eq 'file') { $S.Screen = 'file' } elseif ($PreviewScreen -eq 'list' -and $S.HasList) { $S.Screen = 'list' }
@@ -479,11 +507,12 @@ if ($PreviewScreen) {
 $failure = $null
 try {
     Start-TuiSession -Title 'Media Info'
+    if ($discover) { $S.Discovery = Start-MediaInfoDiscovery $Paths $rootFolder }
     Invoke-TuiLoop -Render { param($w, $h) Get-Screen $w $h } -OnPoll {
         $changed = Update-Probes
         if ($S.Toast -and [datetime]::Now -ge $S.ToastUntil) { $S.Toast = $null; $changed = $true }
         $changed
-    } -Animate { $S.Reading -gt 0 } -TickMilliseconds 150 -PollFrameMilliseconds 150 -OnKey { param($key) Invoke-Key $key }
+    } -Animate { $S.Discovery -or $S.Reading -gt 0 } -TickMilliseconds 150 -PollFrameMilliseconds 150 -OnKey { param($key) Invoke-Key $key }
 } catch {
     $failure = $_
 } finally {

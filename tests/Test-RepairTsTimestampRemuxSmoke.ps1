@@ -136,6 +136,18 @@ try {
         throw 'Parallel folder failure isolation or deterministic result order failed.'
     }
 
+    $mixed = @(& $pwshPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File $repairScript -Path $failureRoot -RemuxWorkers 2 2>&1)
+    $mixedExit = $LASTEXITCODE
+    $mixedText = $mixed -join [Environment]::NewLine
+    if ($mixedExit -eq 0 -or $mixedText -notmatch 'Remux workers: 2' -or $mixedText -notmatch 'Failures: 1' -or
+        $mixedText -notmatch '(?s)\[1/3\].*?a-clean\.mp4.*?\[2/3\].*?FAILED: .*?b-invalid\.ts.*?\[3/3\].*?c-clean\.mp4') {
+        throw "Mixed folder repair did not isolate and report its failed file in order. $mixedText"
+    }
+    if (@(Get-ChildItem -LiteralPath $failureRoot -File -Filter '*.ts').Count -ne 3 -or
+        @(Get-ChildItem -LiteralPath (Join-Path $failureRoot '_TS_FIXED_MP4') -File).Count -ne 2) {
+        throw 'Mixed folder repair must retain three sources and publish only the two successful MP4 files.'
+    }
+
     $problemRoot = Join-Path -Path $smokeRoot -ChildPath 'problem-scan'
     New-Item -ItemType Directory -Path $problemRoot | Out-Null
     $problemPart = Join-Path $problemRoot 'part.ts'
@@ -180,6 +192,26 @@ try {
         throw 'Existing problem-folder file changed during collision handling.'
     }
 
+    # The repeated TS section resets the video timestamps. Repair the same
+    # damaged payload alongside a healthy sibling and compare with serial.
+    $resetFolder = Join-Path $smokeRoot 'timestamp-reset'
+    [void][IO.Directory]::CreateDirectory($resetFolder)
+    $resetSource = Join-Path $resetFolder 'reset.ts'
+    [IO.File]::WriteAllBytes($resetSource, $problemBytes)
+    $resetHash = (Get-FileHash -LiteralPath $resetSource).Hash
+    Copy-Item -LiteralPath $keepInput -Destination (Join-Path $resetFolder 'clean.ts')
+    foreach ($workers in 1, 2) {
+        $repairLog = @(& $pwshPath -NoLogo -NoProfile -File $repairScript -Path $resetFolder -RemuxWorkers $workers -OutputFolderName "fixed-$workers" 2>&1)
+        if ($LASTEXITCODE -ne 0 -or [regex]::Matches(($repairLog -join ' '), 'output has no backwards').Count -ne 2) {
+            throw "Repair of synthetic video timestamp reset failed with $workers workers. $repairLog"
+        }
+        $digest = (Get-FileHash -LiteralPath (Join-Path $resetFolder "fixed-$workers\reset.mp4")).Hash
+        if ($workers -eq 1) { $serialDigest = $digest }
+        if ($digest -ne $serialDigest -or $resetHash -ne (Get-FileHash -LiteralPath $resetSource).Hash) {
+            throw 'The timestamp-reset output differed or the input changed.'
+        }
+    }
+
     & $pwshPath -NoLogo -NoProfile -File $repairScript -Path $batchRoot -SkipInputAnalysis
     if ($LASTEXITCODE -ne 0) {
         throw 'Folder repair smoke failed.'
@@ -191,6 +223,13 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $batchRoot "_TS_FIXED_MP4\$batchName.mp4"))) {
             throw "Folder repair did not create $batchName.mp4."
         }
+    }
+    $serial = @(& $pwshPath -NoLogo -NoProfile -File $repairScript -Path $batchRoot -SkipInputAnalysis -OutputFolderName 'serial' -RemuxWorkers 1 2>&1)
+    if ($LASTEXITCODE -ne 0 -or ($serial -join ' ') -notmatch 'Remux workers: 1') { throw 'Serial rollback failed.' }
+    foreach ($batchName in 'one', 'two') {
+        $autoHash = (Get-FileHash -LiteralPath (Join-Path $batchRoot "_TS_FIXED_MP4\$batchName.mp4")).Hash
+        $serialHash = (Get-FileHash -LiteralPath (Join-Path $batchRoot "serial\$batchName.mp4")).Hash
+        if ($autoHash -ne $serialHash) { throw 'Automatic remux differs from serial output.' }
     }
 
     & $pwshPath -NoLogo -NoProfile -File $repairScript -Path $keepInput -DeleteSource -NoVerify

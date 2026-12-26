@@ -4,8 +4,11 @@ All notable changes to the "Video Encode PowerShell Script" will be documented i
 
 ## [2026-12-26] - Per-file analysis and automatic GPU decoding
 
+- Both attempts use FFmpeg's `-xerror` to catch damaged packets that could previously produce a shorter frame sequence with a successful exit code and unchanged duration. Failed inputs stay in the queue.
+- NVDEC now also handles compatible 8-bit 4:2:0 HEVC, VP9 and AV1 with NVENC. Folder jobs include WebM. High bit depth, PQ/HLG, rotation and interlaced inputs use software decoding.
+- Setting 2 or `-ResizeWidth` caps the width without enlarging smaller files. Setting 7 or `-ResizeEngine CUDA` enables Lanczos with `scale_cuda` and `use_filters=1`. CPU resizing remains the default and is used on retry. Both modes keep resize jobs serial.
 - One input probe now provides dimensions, frame rate, aspect ratio, duration, audio timing and bit rate. Each input gets its own GOP and DVD filter decisions.
-- Compatible progressive H.264 files use NVDEC by default with NVENC. A failed GPU decode retries once on the CPU. Setting 5 or `-Decode CPU` forces CPU decoding. Setting 6 allows two concurrent NVENC jobs. The default is one job. QTGMC, x264 and filtered inputs run serially.
+- Compatible progressive H.264 files use NVDEC by default with NVENC. A failed GPU attempt retries once with CPU decoding. Setting 5 or `-Decode CPU` forces CPU decoding. Setting 6 allows two concurrent NVENC jobs. The default is one job. QTGMC, x264 and filtered inputs run serially.
 - Batch preflight rejects conflicting destinations. Each MP4 is probed before a same-directory move that refuses to overwrite an existing file.
 
 ## [2026-09-01] - Automatic NVENC/x264 Selection

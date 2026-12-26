@@ -42,16 +42,29 @@
 |---|---|---|
 | Media Inspector | Έως 8 αναγνώσεις σε SSD, 2 σε HDD, 4 σε άγνωστο δίσκο ή network. Η επιλογή του χρήστη παίρνει προτεραιότητα. | `-Jobs 1` έως `-Jobs 12` |
 | Check Audio | Έως 12 σε SSD, 3 σε HDD, 4 αλλού. Ο αριθμός περιορίζεται στο πλήθος των αρχείων. | `-Jobs 1` έως `-Jobs 32` |
-| Audio encode και audio queue | Έως 4 σε SSD, 1 στους άλλους δίσκους. | Πλήκτρο J ή `-Jobs 1` έως `-Jobs 8` |
+| Audio encode και audio queue | Σε SSD ένα αρχείο ανά δύο διαθέσιμα CPU threads, έως 8. Σε άλλους ή άγνωστους δίσκους ένα αρχείο. | Πλήκτρο J ή `-Jobs 1` έως `-Jobs 8` |
 | Στατικές εικόνες και VTT | Έως 4 ανεξάρτητες μετατροπές. Τα animations περνούν ένα ένα από FFmpeg. | `-Jobs 1` έως `-Jobs 8` |
-| Video encode και video queue | Ένα αρχείο, NVDEC σε συμβατά αρχεία και CPU decode στα υπόλοιπα. Αυτόματη επιλογή NVENC ή x264. | Ρύθμιση 5 για επιλογή decoder και 6 για δεύτερο NVENC job. |
+| Video encode και video queue | Ένα αρχείο, NVDEC σε συμβατά αρχεία και CPU decode στα υπόλοιπα. Αυτόματη επιλογή NVENC ή x264. | Πλήκτρο + και μετά 2 για πλάτος, 5 για decoder, 6 για δεύτερο NVENC job, 7 για CPU ή CUDA resize. |
+| TS folder remux | Δύο αρχεία όταν οι διαδρομές πηγής, εξόδου και προσωρινών αρχείων βρίσκονται σε NVMe. Με διαγραφή πηγής πάντα ένα αρχείο. | `-RemuxWorkers 1` ή `-RemuxWorkers 2` |
 
-Με `-Jobs 1` οι εργασίες γίνονται σειριακά. Στο video το δεύτερο job και το NVDEC
-ισχύουν μόνο με NVENC για progressive H.264 8-bit 4:2:0 χωρίς rotation, CPU filters ή
-διαδρομή DVD. Αν αποτύχει το NVDEC, γίνεται μία νέα προσπάθεια με CPU decode για το
-συγκεκριμένο αρχείο. Το επόμενο συμβατό αρχείο ξεκινά πάλι με NVDEC. Με `-Decode CPU`
-μπορείς να επιλέξεις CPU decode για όλη την παρτίδα, διατηρώντας το NVENC. Το
-QTGMC παραμένει σειριακό ανά αρχείο με `Prefetch(14)`.
+Στον Inspector η αναζήτηση σε φακέλους δείχνει πόσα αρχεία βρέθηκαν. Με Q την
+ακυρώνεις. Η αναζήτηση παραλείπει junctions και συμβολικούς συνδέσμους προς
+υποφακέλους. Η λίστα ταξινομείται πριν ξεκινήσει η ανάγνωση των metadata.
+
+Με `-Jobs 1` οι μετατροπές γίνονται σειριακά. Στο video το NVDEC υποστηρίζει
+συμβατά progressive H.264, HEVC, VP9 και AV1 8-bit 4:2:0 με NVENC. Οι φάκελοι
+περιλαμβάνουν πλέον και WebM. Rotation, 10-bit, HDR με PQ/HLG, DVD και CPU filters
+χρησιμοποιούν τη διαδρομή CPU. Με `-Decode CPU` επιλέγεις CPU decode για όλη την
+παρτίδα, διατηρώντας το NVENC. Το δεύτερο job ισχύει μόνο σε συμβατά αρχεία χωρίς
+φίλτρα. Το QTGMC παραμένει σειριακό ανά αρχείο με `Prefetch(14)`.
+
+Το πλάτος είναι ανώτατο όριο σε ζυγό αριθμό pixels. Με `-ResizeWidth 0` διατηρείς
+την αρχική ανάλυση. Η προεπιλογή για resize είναι CPU. Το CUDA Lanczos χρησιμοποιεί
+NVDEC και FFmpeg με `scale_cuda` και `use_filters`. Αν αποτύχει το GPU encode,
+το αρχείο ξαναδοκιμάζεται μία φορά με CPU decode και το αντίστοιχο CPU resize.
+Το επόμενο συμβατό αρχείο ξεκινά πάλι με NVDEC. Το FFmpeg εκτελείται με `-xerror`
+και στις δύο προσπάθειες. Σε σφάλμα αποκωδικοποίησης που επιμένει, το αρχείο
+παραμένει στην ουρά και δεν δημοσιεύεται ελλιπές MP4.
 
 Οι ουρές διατηρούν αποτυχίες και εκκρεμή αρχεία. Στο video έλεγξε πρώτα τον φάκελο
 `encoded`. Αν υπάρχει ήδη ο προορισμός ή δύο διαφορετικά αρχεία παράγουν το ίδιο
@@ -62,9 +75,10 @@ MP4, η παρτίδα σταματά πριν από την πρώτη μετα
 pwsh -File '.\Video\inspector\inspect.ps1' -NonInteractive -Jobs 12 'E:\Media'
 pwsh -File '.\Video\video_encode.ps1' -TargetPath 'E:\Media' -Batch -Jobs 2
 pwsh -File '.\Video\video_encode.ps1' -TargetPath 'E:\Media' -Batch -Decode CPU -Jobs 1
+pwsh -File '.\Video\video_encode.ps1' -TargetPath 'E:\Media' -Batch -Decode NVDEC -ResizeWidth 1920 -ResizeEngine CUDA
 ```
 
-Οι δύο εντολές video είναι εναλλακτικές. Το Survey χρησιμοποιεί το ξεχωριστό
+Οι εντολές video είναι εναλλακτικές. Το Survey χρησιμοποιεί το ξεχωριστό
 `SmartCutCases` και έχει δικά του όρια ανά φυσικό δίσκο.
 
 ### Έλεγχος εγκατάστασης

@@ -10,6 +10,29 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('encode-ts-concurrency-' + [guid]:
 [void][IO.Directory]::CreateDirectory($root)
 $shell = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
 $target = Join-Path $root 'target.mp4'
+. (Join-Path $repo 'Video\lib\TsRemuxBatch.ps1')
+
+# Exercise automatic storage selection without requiring a second drive.
+& {
+    function Get-CimInstance {
+        param($ClassName)
+        if ($ClassName -eq 'MSFT_Disk') {
+            [pscustomobject]@{ Number = 0; BusType = 17 }
+            [pscustomobject]@{ Number = 1; BusType = 11 }
+        } else {
+            [pscustomobject]@{ DriveLetter = 'C'; DiskNumber = 0 }
+            [pscustomobject]@{ DriveLetter = 'D'; DiskNumber = 1 }
+        }
+    }
+    $plan = @(@{ File = 'C:\a.ts'; Output = 'C:\a.mp4' }, @{ File = 'C:\b.ts'; Output = 'C:\b.mp4' })
+    if ((Get-TsRemuxLimit $plan '' 0 $false) -ne 2) { throw 'Two files on NVMe should use two workers.' }
+    if ((Get-TsRemuxLimit $plan 'D:\tmp' 0 $false) -ne 1) { throw 'A SATA temp path requires serial auto mode.' }
+    if ((Get-TsRemuxLimit $plan 'Z:\tmp' 0 $false) -ne 1) { throw 'An unknown temp path requires serial auto mode.' }
+    if ((Get-TsRemuxLimit $plan '' 2 $true) -ne 1) { throw 'Explicit source deletion must be serial.' }
+    if ((Get-TsRemuxLimit $plan '' 1 $false) -ne 1) { throw 'Serial rollback must remain available.' }
+    $plan[1].Output = '\\server\share\b.mp4'
+    if ((Get-TsRemuxLimit $plan '' 0 $false) -ne 1) { throw 'A network output requires serial auto mode.' }
+}
 
 function Invoke-IsolatedRepair([string]$Source, [string[]]$Options) {
     $info = [Diagnostics.ProcessStartInfo]::new($shell)
@@ -60,9 +83,18 @@ class TestTool {
             return target.EndsWith("bad-flood.ts") ? 17 : 0;
         }
         if (target == "-") return 0;
+        if (target.EndsWith(".stage.mkv") && target.Contains("overlap-")) {
+            // Both inputs must reach the first FFmpeg stage before either
+            // can finish. A serial worker disguised as a pool times out.
+            string dir = Path.GetDirectoryName(target);
+            File.WriteAllText(target + ".ready", "started");
+            for (int i = 0; i < 80 && Directory.GetFiles(dir, "*.ready").Length < 2; i++) Thread.Sleep(50);
+            if (Directory.GetFiles(dir, "*.ready").Length != 2) return 42;
+        }
         if (target.EndsWith(".mp4")) {
             // Another writer wins after the initial collision check.
-            File.WriteAllText(Environment.GetEnvironmentVariable("TS_TEST_WINNER"), "winner");
+            if (!target.Contains("overlap-"))
+                File.WriteAllText(Environment.GetEnvironmentVariable("TS_TEST_WINNER"), "winner");
         }
         if (File.Exists(target)) return 1;
         File.WriteAllText(target, "ours");
@@ -93,6 +125,33 @@ try {
         [IO.File]::ReadAllText($clean) -ne 'source' -or @(Get-ChildItem -LiteralPath $root -Filter '*.stage.*').Count) {
         throw "Collision handling damaged the winning output, source, or staging cleanup. $($collision.Text)"
     }
+    $parallel = Join-Path $root 'overlap-test'
+    [void][IO.Directory]::CreateDirectory($parallel)
+    foreach ($name in 'a.ts', 'b.ts') { [IO.File]::WriteAllText((Join-Path $parallel $name), 'source') }
+    $paired = Invoke-IsolatedRepair $parallel @('-RemuxWorkers', '2')
+    if ($paired.Code -ne 0 -or $paired.Text -notmatch 'Remux workers: 2' -or
+        $paired.Text -notmatch '(?s)\[1/2\].*?a\.ts.*?Output: .*?a\.mp4.*?\[2/2\].*?b\.ts.*?Output: .*?b\.mp4' -or
+        [regex]::Matches($paired.Text, 'Verification: copy-mode remux read').Count -ne 2) {
+        throw "Two FFmpeg stages did not overlap or their reports interleaved. $($paired.Text)"
+    }
+    $conflicts = Join-Path $root 'collisions'
+    foreach ($child in 'left', 'right') {
+        $dir = Join-Path $conflicts $child
+        [void][IO.Directory]::CreateDirectory($dir)
+        [IO.File]::WriteAllText((Join-Path $dir 'same.ts'), 'source')
+    }
+    $duplicate = Invoke-IsolatedRepair $conflicts @('-Recurse', '-OutputFolderName', '..\shared', '-RemuxWorkers', '2')
+    if ($duplicate.Code -eq 0 -or $duplicate.Text -notmatch 'Failures: 2' -or
+        (Test-Path -LiteralPath (Join-Path $conflicts 'shared\same.mp4'))) {
+        throw 'Overlapping output paths must be rejected before either writer starts.'
+    }
+    # Deletion is deliberately serial even under an explicit two-worker request.
+    $serial = Invoke-IsolatedRepair $conflicts @('-Recurse', '-RemuxWorkers', '2', '-DeleteSource')
+    if ($serial.Code -ne 0 -or $serial.Text -notmatch 'Remux workers: 1' -or
+        @(Get-ChildItem -LiteralPath $conflicts -Recurse -Filter '*.ts').Count -ne 0 -or
+        @(Get-ChildItem -LiteralPath $conflicts -Recurse -Filter '*.mp4').Count -ne 2) {
+        throw "Explicit source cleanup must use the serial path. $($serial.Text)"
+    }
     if (-not ('EncodeRepair.TimestampProbe' -as [type])) { Add-Type -Path (Join-Path $repo 'Video\lib\TimestampProbe.cs') }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $reader = [EncodeRepair.TimestampProbe]::new([Diagnostics.ProcessStartInfo]::new($probe, '--stall'), 500)
@@ -116,7 +175,7 @@ try {
         $video.CadenceShort -or $video.CadenceLong -or [math]::Abs($video.ApproxMissingSeconds - 0.88) -gt 1e-6) {
         throw 'DTS order, PTS order, repeated timestamps or gap calculation changed.'
     }
-    Write-Host 'PASS: TS diagnostic flood, empty result, worker isolation, timeout, competing writer and source preservation.'
+    Write-Host 'PASS: TS diagnostic flood, worker overlap, ordered reporting, collisions, serial deletion, timeout and source preservation.'
 } finally {
     $prefix = Join-Path ([IO.Path]::GetTempPath()) 'encode-ts-concurrency-'
     if ([IO.Path]::GetFullPath($root).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {

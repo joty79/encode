@@ -77,7 +77,9 @@ function Invoke-VideoRender {
         $gpu = $Plan.Nvdec
         do {
             $stage = [IO.Path]::Combine($dir.FullName, ".encode-$([guid]::NewGuid().ToString('N')).mp4")
-            $ffArgs = @('-nostdin', '-n', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats')
+            # Recoverable decoder errors can silently drop frames while preserving duration.
+            # Require both the GPU attempt and the software retry to fail on these errors.
+            $ffArgs = @('-nostdin', '-n', '-xerror', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats')
             if ($gpu) {
                 Write-Host "NVDEC -> NVENC ($($file.Name))" -ForegroundColor Cyan
                 $ffArgs += @('-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda')
@@ -85,7 +87,12 @@ function Invoke-VideoRender {
             if ($avs) { $ffArgs += @('-i', $avs) }
             $audio = if ($avs) { '1:a:0?' } else { '0:a:0?' }
             $ffArgs += @('-i', $file.FullName, '-map', '0:v:0', '-map', $audio, '-avoid_negative_ts', 'make_zero')
-            $ffArgs += $Plan.Filters
+            if ($gpu -and $Plan.CudaScale) {
+                Write-Host "CUDA resize (Lanczos): $($Plan.CudaScale)" -ForegroundColor Cyan
+                $ffArgs += @('-vf', $Plan.CudaScale)
+            } else {
+                $ffArgs += $Plan.Filters
+            }
             if ($gpu) {
                 # A software pixel format would force a transfer back from CUDA.
                 $ffArgs += @($Plan.EncoderArgs | Where-Object { $_ -notin '-pix_fmt', 'yuv420p' })

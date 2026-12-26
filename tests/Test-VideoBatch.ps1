@@ -71,15 +71,68 @@ try {
         Assert-Video ([bool]($log -match 'NVDEC -> NVENC') -eq $expectGpu) "Wrong decode choice for $mode"
     }
 
+    # Keep the MP4 index and duration intact but break ten H.264 length prefixes.
+    # FFmpeg otherwise returns 0 even though the decoded output loses ten frames.
+    $clean = Join-Path $mixed '24.mp4'
+    $packets = & ffprobe -v error -select_streams v:0 -show_entries packet=pos,size -of json $clean
+    Assert-Video ($LASTEXITCODE -eq 0) 'Could not locate video packets'
+    $videoPackets = @(($packets -join '' | ConvertFrom-Json).packets)
+    Assert-Video ($videoPackets.Count -eq 72) 'Unexpected video packet count'
+    $damaged = [IO.File]::ReadAllBytes($clean)
+    foreach ($packet in $videoPackets[24..33]) {
+        Assert-Video ([int]$packet.size -gt 4) 'Short fixture packet'
+        [array]::Copy([byte[]](127,255,255,255), 0, $damaged, [int]$packet.pos, 4)
+    }
+    '{"EncoderPreference":"auto","GOP":1}' | Set-Content -LiteralPath $settings
+    foreach ($jobCount in 1, 2) {
+        $pair = [IO.Directory]::CreateDirectory((Join-Path $dir.FullName "damaged-$jobCount")).FullName
+        [IO.File]::WriteAllBytes((Join-Path $pair 'bad.mp4'), $damaged)
+        [IO.File]::Copy($clean, (Join-Path $pair 'good.mp4'))
+        $log = & $pwsh -NoProfile -File $encoder -TargetPath $pair -Batch -Jobs $jobCount 2>&1
+        $exitCode = $LASTEXITCODE
+        $outputs = @(Get-ChildItem -LiteralPath (Join-Path $pair 'encoded') -File -Force)
+        Assert-Video ($exitCode -eq 1 -and $outputs.Count -eq 1 -and $outputs[0].Name -eq 'good.mp4') "Dropped frames accepted or stage leaked with $jobCount job(s)"
+        if ($log -match 'NVDEC -> NVENC \(bad.mp4\)') {
+            Assert-Video (@($log -match 'Retrying with CPU decode').Count -eq 1) 'Damaged video needs exactly one CPU retry'
+        }
+        $frames = & ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 $outputs[0].FullName
+        Assert-Video ($LASTEXITCODE -eq 0 -and $frames -eq 72) 'Healthy input lost frames'
+    }
+
+    # Saved CUDA preference applies only when resizing and NVDEC are both enabled.
+    '{"EncoderPreference":"auto","GOP":1,"ResizeWidth":256,"ResizeEngine":"CUDA"}' | Set-Content -LiteralPath $settings
+    foreach ($case in 'saved-gpu','cpu-filter','cpu-decode','smaller','disable') {
+        $source = Join-Path $dir.FullName "$case.mp4"
+        [IO.File]::Copy($clean, $source)
+        $options = switch ($case) {
+            'cpu-filter' { '-ResizeEngine','CPU' }
+            'cpu-decode' { '-Decode','CPU' }
+            'smaller'    { '-ResizeWidth','640' }
+            'disable'    { '-ResizeWidth','0' }
+            default      { @() }
+        }
+        $log = & $pwsh -NoProfile -File $encoder -TargetPath $source -Batch @options
+        $status = $LASTEXITCODE
+        $file = Join-Path $dir.FullName "encoded\$case.mp4"
+        Assert-Video ($status -eq 0 -and [IO.File]::Exists($file)) "Failed resize for $case"
+        $expected = if ($case -in 'smaller','disable') { '320x240' } else { '256x192' }
+        $size = & ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x $file
+        Assert-Video ($LASTEXITCODE -eq 0 -and $size -eq $expected) "Unexpected dimensions for $case ($size)"
+        $expectScale = $case -eq 'saved-gpu' -and [bool]($log -match 'Encoder: NVENC')
+        Assert-Video ([bool]($log -match 'CUDA resize') -eq $expectScale) "Wrong resize engine for $case"
+    }
+
     # Fault injection at the process boundary. Verify retry, late collision and validation failure.
     . (Join-Path $root 'lib\VideoRender.ps1')
     $file = Get-Item -LiteralPath (Join-Path $retry 'b.mp4')
-    $plan = @{ File = $file; Avs = $null; Duration = 3; Nvdec = $true; Filters = @(); EncoderArgs = @('-pix_fmt','yuv420p') }
+    $plan = @{ File = $file; Avs = $null; Duration = 3; Nvdec = $true; Filters = @('-vf','scale=256:-2')
+        CudaScale = 'scale_cuda=256:-2:interp_algo=lanczos:use_filters=1'; EncoderArgs = @('-pix_fmt','yuv420p') }
     $target = Join-Path $retry 'encoded\b.mp4'
     [IO.File]::Delete($target)
     function Invoke-FFmpegWithProgress {
         param($FFmpegArgs, $TotalSec, $Label)
         $script:calls++
+        $script:renderArgs.Add($FFmpegArgs)
         [IO.File]::WriteAllText($FFmpegArgs[-1], 'staging')
         if ($FFmpegArgs -contains '-hwaccel') { return 1 }
         if ($script:late) { [IO.File]::WriteAllText($target, 'concurrent writer') }
@@ -91,10 +144,16 @@ try {
     }
     foreach ($scenario in 'invalid','late','success') {
         $script:calls = 0
+        $script:renderArgs = [Collections.Generic.List[object]]::new()
         $script:late = $scenario -eq 'late'
         $script:probeCode = if ($scenario -eq 'invalid') { 1 } else { 0 }
         $published = @(Invoke-VideoRender $plan)
         Assert-Video ($script:calls -eq 2) 'Expected exactly one CPU fallback'
+        $gpuArgs, $cpuArgs = $script:renderArgs
+        Assert-Video ($gpuArgs -contains '-xerror' -and $cpuArgs -contains '-xerror') 'Both attempts must reject decode errors'
+        Assert-Video ($gpuArgs -contains $plan.CudaScale -and $gpuArgs -notcontains 'scale=256:-2') 'GPU used software filter'
+        Assert-Video ($cpuArgs -contains 'scale=256:-2' -and $cpuArgs -notcontains $plan.CudaScale -and
+            $cpuArgs -notcontains '-hwaccel' -and $cpuArgs -contains 'yuv420p') 'Incomplete software resize fallback'
         Assert-Video (($published.Count -eq 1) -eq ($scenario -eq 'success')) 'Unexpected success status'
         if ($script:late) {
             Assert-Video ([IO.File]::ReadAllText($target) -eq 'concurrent writer') 'Overwrote a late target'
@@ -102,7 +161,7 @@ try {
         }
         Assert-Video (@(Get-ChildItem -LiteralPath (Join-Path $retry 'encoded') -Force -Filter '.encode-*').Count -eq 0) 'Stage leaked'
     }
-    Write-Host 'PASS: mixed frame rates, x264, preflight, bad input, NVDEC fallback, late collision and failed validation.'
+    Write-Host 'PASS: mixed rates, x264, preflight, damaged packets, NVDEC and resize fallback, late collision and failed validation.'
 } finally {
     $expectedParent = [IO.Path]::GetFullPath($base).TrimEnd('\')
     if ($dir.Parent.FullName.TrimEnd('\') -eq $expectedParent -and $dir.Name -match '^video-batch-[0-9a-f]{32}$') {

@@ -3,6 +3,8 @@ param (
     [switch]$Batch,
     [ValidateSet('CPU', 'NVDEC')][string]$Decode = 'NVDEC',
     [ValidateRange(1,2)][int]$Jobs = 1,
+    [ValidateSet('CPU', 'CUDA')][string]$ResizeEngine = 'CPU',
+    [ValidateRange(0, 16384)][ValidateScript({ $_ % 2 -eq 0 })][int]$ResizeWidth = 0,
     # Queue manager hands over the exact snapshot it has preflighted.
     [Parameter(DontShow)][object]$QueuePlan,
     [Parameter(DontShow)][Collections.Generic.HashSet[string]]$Completed,
@@ -23,7 +25,6 @@ $defaultGOPSeconds = 1
 $nvencQP = $defaultNvencQP
 $x264CRF = $defaultX264CRF
 $encoderPreference = "auto"
-$resizeWidth = $null
 $gopSeconds = $defaultGOPSeconds
 
 # ===============================
@@ -286,10 +287,27 @@ function Read-LineOrEsc {
     }
 }
 
+function Test-NvdecInput {
+    param([hashtable]$Video)
+
+    # Keep high bit depth, HDR, alpha, rotation and interlaced material off the
+    # direct NV12 -> H.264 path. Some WebM files omit field_order entirely.
+    if ($Video['codec_name'] -notin 'h264','hevc','vp9','av1' -or
+        $Video['pix_fmt'] -ne 'yuv420p' -or $Video['color_transfer'] -in 'smpte2084','arib-std-b67' -or
+        ($Video['tags'] -and $Video.tags.PSObject.Properties['alpha_mode'] -and $Video.tags.alpha_mode -eq '1')) {
+        return $false
+    }
+    foreach ($data in $Video['side_data_list']) {
+        if ($data.PSObject.Properties['rotation'] -and $data.rotation -ne 0) { return $false }
+    }
+    return ($Video['field_order'] -eq 'progressive' -or
+        ($Video.codec_name -in 'vp9','av1' -and (!$Video['field_order'] -or $Video['field_order'] -eq 'unknown')))
+}
+
 function Get-VideoInfo {
     param([string]$InputPath)
 
-    $entries = 'stream=codec_type,codec_name,start_time,duration,sample_rate,width,height,r_frame_rate,sample_aspect_ratio,display_aspect_ratio,pix_fmt,field_order:stream_side_data=rotation'
+    $entries = 'stream=codec_type,codec_name,start_time,duration,sample_rate,width,height,r_frame_rate,sample_aspect_ratio,display_aspect_ratio,pix_fmt,field_order,color_transfer:stream_side_data=rotation:stream_tags=alpha_mode'
     $raw = & ffprobe -v error -show_entries $entries -show_entries format=duration,bit_rate -of json $InputPath
     $ffprobeExitCode = $LASTEXITCODE
     if ($ffprobeExitCode -ne 0) {
@@ -320,8 +338,7 @@ function Get-VideoInfo {
             DAR = if ($v['display_aspect_ratio']) { $v.display_aspect_ratio } else { 'N/A' }
             Bitrate = [double]$format['bit_rate']
             Duration = [math]::Max(0.0, [double]$format['duration'])
-            CudaCompatible = ($v['codec_name'] -eq 'h264' -and $v['pix_fmt'] -eq 'yuv420p' -and
-                $v['field_order'] -eq 'progressive' -and -not ($v['side_data_list'] | Where-Object rotation -ne 0))
+            CudaCompatible = Test-NvdecInput $v
         }
     } catch {
         return @{ Succeeded = $false; ExitCode = 0; Error = 'ffprobe returned incomplete or invalid video metadata.' }
@@ -331,7 +348,7 @@ function Get-VideoInfo {
 function Show-LimitWidthMenu {
     param([int]$InputWidth)
 
-    $candidates = @(1280, 960, 640) | Where-Object { $_ -lt $InputWidth }
+    $candidates = @(@(1920, 1280, 960, 640) | Where-Object { $_ -lt $InputWidth })
 
     while ($true) {
         Write-Host ""
@@ -364,7 +381,7 @@ function Show-LimitWidthMenu {
         if ($k.KeyChar -ge '0' -and $k.KeyChar -le '9') {
             $choice = [int]([string]$k.KeyChar)
 
-            if ($choice -eq 0) { return $null }
+            if ($choice -eq 0) { return 0 }
 
             if ($choice -ge 1 -and $choice -le $candidates.Count) {
                 return $candidates[$choice - 1]
@@ -375,17 +392,17 @@ function Show-LimitWidthMenu {
                 Write-Host "Custom width:" -ForegroundColor Cyan
                 Write-Host "--------------------------"
             
-                Write-Host "New Width: " -NoNewline
+                Write-Host "New width (even pixels): " -NoNewline
                 $line = Read-LineOrEsc
                 Write-Host ""                
                 if ($null -eq $line) { continue }
 
-                if ($line -match '^\d+$') {
+                if ($line -match '^\d{1,5}$' -and [int]$line -ge 2 -and [int]$line -le 16384 -and [int]$line % 2 -eq 0) {
                     $cw = [int]$line
                     if ($cw -ge $InputWidth) {
                         Write-Host "Width >= input width. Resize will be skipped." -ForegroundColor Yellow
                         Start-Sleep -Milliseconds 600
-                        return $null
+                        return 0
                     }
                     return $cw
                 }
@@ -501,7 +518,7 @@ function Print-IntroScreen {
     Write-LabelValue "Encoder: " "$(Get-EncoderSelectionDisplay)"
     Write-LabelValue "Decode / NVENC jobs: " "$Decode / $Jobs"
     Write-LabelValue "$(Get-QualityLabel): " "$(Get-QualityValue)"
-    Write-LabelValue "Resize: " "Keep original resolution"
+    Write-LabelValue "Resize: " "$(Get-ResizeDisplay) / $ResizeEngine"
     Write-LabelValue "Keyframe (GOP): " "$defaultGOPSeconds second (approx)"
     Write-Host ""
     Write-Host "Press " -ForegroundColor DarkGray -NoNewline
@@ -581,12 +598,13 @@ function Show-SettingsMenu {
         Write-Host "4) " -NoNewline
         Write-Host "Encoder: " -NoNewline
         Write-Host "$(Get-EncoderSelectionDisplay)" -ForegroundColor Green
-        Write-Host "5) Decode: $Decode (NVDEC for compatible H.264, automatic CPU fallback)"
+        Write-Host "5) Decode: $Decode (NVDEC for compatible H.264, HEVC, VP9 and AV1, automatic CPU fallback)"
         Write-Host "6) NVENC jobs: $Jobs (filtered video and QTGMC stay serial)"
+        Write-Host "7) Resize engine: $ResizeEngine (CUDA Lanczos needs NVDEC, otherwise CPU)"
 
         Write-Host ""
         Write-Host "Press " -ForegroundColor DarkGray -NoNewline
-        Write-Host "1/2/3/4/5/6" -NoNewline
+        Write-Host "1/2/3/4/5/6/7" -NoNewline
         Write-Host " to edit. " -ForegroundColor DarkGray -NoNewline
         Write-Host "ENTER" -ForegroundColor Green -NoNewline
         Write-Host " to continue. " -ForegroundColor DarkGray
@@ -643,7 +661,7 @@ function Show-SettingsMenu {
             }
             '2' {
                 $rw = Show-LimitWidthMenu -InputWidth $vi.Width
-                if ($rw) { $script:resizeWidth = $rw } else { $script:resizeWidth = $null }
+                if ($null -ne $rw) { $script:resizeWidth = $rw }
             }
             '3' {
                 while ($true) {
@@ -681,6 +699,7 @@ function Show-SettingsMenu {
             '4' { Show-EncoderMenu }
             '5' { $script:Decode = if ($Decode -eq 'CPU') { 'NVDEC' } else { 'CPU' } }
             '6' { $script:Jobs = 3 - $Jobs }
+            '7' { $script:ResizeEngine = if ($ResizeEngine -eq 'CPU') { 'CUDA' } else { 'CPU' } }
         }
     }
 }
@@ -710,6 +729,7 @@ if (-not $Batch) {
         X264CRF           = $x264CRF
         QP                = $nvencQP
         ResizeWidth       = $resizeWidth
+        ResizeEngine      = $ResizeEngine
         GOP               = $gopSeconds
         Decode            = $Decode
         Jobs              = $Jobs
@@ -740,7 +760,12 @@ else {
             $x264CRF = Get-ValidatedIntegerSetting -Value $s.X264CRF -Minimum 0 -Maximum 51 `
                 -DefaultValue $defaultX264CRF -Name "x264 CRF"
         }
-        $resizeWidth = $s.ResizeWidth
+        if (-not $PSBoundParameters.ContainsKey('ResizeEngine') -and $s.ResizeEngine -in 'CPU','CUDA') {
+            $ResizeEngine = $s.ResizeEngine
+        }
+        if (-not $PSBoundParameters.ContainsKey('ResizeWidth') -and $s.ResizeWidth) {
+            $resizeWidth = $s.ResizeWidth
+        }
         $gopSeconds = Get-ValidatedIntegerSetting -Value $s.GOP -Minimum 1 -Maximum 3600 `
             -DefaultValue $defaultGOPSeconds -Name "GOP"
     }
@@ -807,6 +832,7 @@ function New-VideoPlan {
     # ===============================
 
     $vfArgs = @()
+    $cudaScale = $null
 
     # Legacy DVD detection (anamorphic only)
     $isLegacyDVD = (
@@ -815,6 +841,7 @@ function New-VideoPlan {
         $vi.SAR -ne "1:1"
     )
 
+    $compatible = $activeEncoder -eq 'nvenc' -and $vi.CudaCompatible -and -not $legacy -and -not $isLegacyDVD
     if ($isLegacyDVD) {
 
         # Parse DAR (e.g. "4:3", "16:9", "20:11")
@@ -845,12 +872,14 @@ function New-VideoPlan {
             # no vfArgs → leave as-is
         }
     }
-    elseif ($resizeWidth) {
-        # User-selected resize
+    elseif ($resizeWidth -and $resizeWidth -lt $vi.Width) {
+        # Retain a software filter for the retry. Never upscale smaller batch members.
         $vfArgs = @("-vf", "scale=${resizeWidth}:-2")
+        if ($compatible -and $Decode -eq 'NVDEC' -and $ResizeEngine -eq 'CUDA') {
+            $cudaScale = "scale_cuda=${resizeWidth}:-2:interp_algo=lanczos:use_filters=1"
+        }
     }
 
-    $compatible = $activeEncoder -eq 'nvenc' -and $vi.CudaCompatible -and -not $legacy -and -not $vfArgs.Count
     $avs = $null
     if ($legacy -and $Detection.Interlaced) {
         Write-Host "Deinterlacing $($Detection.Field) with QTGMC" -ForegroundColor Green
@@ -862,8 +891,9 @@ function New-VideoPlan {
         Filters = $vfArgs
         EncoderArgs = $videoEncoderArgs
         Avs = $avs
-        Nvdec = $compatible -and $Decode -eq 'NVDEC'
-        Parallel = $compatible -and $Jobs -eq 2 -and $PSVersionTable.PSVersion.Major -ge 7
+        CudaScale = $cudaScale
+        Nvdec = $compatible -and $Decode -eq 'NVDEC' -and (-not $vfArgs.Count -or $cudaScale)
+        Parallel = $compatible -and -not $vfArgs.Count -and $Jobs -eq 2 -and $PSVersionTable.PSVersion.Major -ge 7
     }
 }
 

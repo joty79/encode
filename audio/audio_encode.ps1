@@ -195,7 +195,7 @@ function Read-AudioSettings($First, $Type, $Count, $Choice, $Jobs) {
         Print-IntroScreen $First.Info $Type ([IO.Path]::GetFileName($First.Path)) $Choice
         Write-Host ""
         if ($Count -gt 1) {
-            $label = if ($Jobs) { "$Jobs" } else { 'Auto (SSD 4, other drives 1)' }
+            $label = if ($Jobs) { "$Jobs" } else { "Auto (SSD $([Math]::Min($Count, (Get-AudioSsdLimit))), others 1)" }
             Write-Host "$Count files, same format for all.  J  Parallel jobs: $label" -ForegroundColor Cyan
         }
         Write-Host "0  Default format    Enter  Start    Esc  Cancel" -ForegroundColor Gray

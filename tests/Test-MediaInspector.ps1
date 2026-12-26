@@ -196,4 +196,43 @@ Assert-That ((Get-KeyFrame @('Escape') $cfr 'file') -match 'Q quits') 'Esc on a 
 Assert-That ((Get-KeyFrame @('q')) -match 'QUIT after q') 'Q quits'
 Assert-That ((Get-KeyFrame @('f', 'q')) -notmatch 'QUIT') 'While filtering, Q is typed text'
 
+# ---- folder discovery -----------------------------------------------------------------------
+$tree = [IO.Directory]::CreateDirectory((Join-Path $OutputDirectory 'tree [folder]')).FullName
+$nested = [IO.Directory]::CreateDirectory((Join-Path $tree 'nested')).FullName
+$empty = [IO.Directory]::CreateDirectory((Join-Path $tree 'empty')).FullName
+$missing = Join-Path $tree 'missing'
+foreach ($name in 'Ä test.MKV', 'Ä test-2.mkv', 'Ζ ήχος.WAV', 'a.Mp4', 'skip.txt', 'nested\file with spaces.AAC') {
+    [IO.File]::WriteAllText((Join-Path $tree $name), 'discovery only')
+}
+$sorted = @([IO.DirectoryInfo]::new($tree).EnumerateFiles('*', [IO.SearchOption]::AllDirectories) |
+    Where-Object { $_.Extension -ne '.txt' } | Sort-Object FullName)
+$expected = @($cfr) + @($sorted.FullName) + @($cfr)
+$inputPaths = @($cfr, $tree, $empty, $missing, $cfr)
+$sync = Resolve-MediaInfoTargets $inputPaths
+Assert-That (($sync.Files.FullName -join '|') -ceq ($expected -join '|')) 'Discovery preserves folder sort, repeated inputs, mixed case and Unicode'
+Assert-That ($sync.Failures.Count -eq 2 -and $sync.Failures[0].Path -ceq $empty -and $sync.Failures[1].Path -ceq $missing) 'Empty and missing folders report failures in order'
+
+$alias = Join-Path $tree 'second path to nested'
+$null = New-Item -ItemType Junction -Path $alias -Target $nested -ErrorAction Stop
+try {
+    $discovery = Start-MediaInfoDiscovery $inputPaths ''
+    try {
+        Assert-That ($discovery.Handle.AsyncWaitHandle.WaitOne(10000)) 'Background discovery completes with a nested junction'
+        $batch = $discovery.PS.EndInvoke($discovery.Handle)[0]
+        Assert-That (-not $discovery.PS.HadErrors -and ($batch.Files.FullName -join '|') -ceq ($expected -join '|')) 'Background worker skips nested junctions and preserves synchronous ordering'
+        Assert-That ($discovery.Progress.Found -eq 7 -and $batch.Entries.Count -eq 7 -and $batch.Entries[0].Key -eq '0' -and $batch.Entries[-1].Key -eq '6' -and $batch.Failures.Count -eq 2) 'Background entries keep index keys and partial failures'
+    } finally { Stop-MediaInfoDiscovery $discovery }
+} finally { [IO.Directory]::Delete($alias) }
+
+$singleTree = Resolve-MediaInfoTargets @($tree)
+$labels = New-MediaInfoEntries $singleTree.Files $tree
+Assert-That ('nested\file with spaces.AAC' -cin $labels.ForEach({ $_.Search })) 'Single-folder labels remain relative'
+$discovery = Start-MediaInfoDiscovery (@($tree) * 5000) ''
+try {
+    $until = [DateTime]::UtcNow.AddSeconds(5)
+    while (-not $discovery.Progress.Found -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 5 }
+    Assert-That ($discovery.Progress.Found -and -not $discovery.Handle.IsCompleted) 'Discovery reports progress before reading all folders'
+} finally { Stop-MediaInfoDiscovery $discovery }
+Assert-That ($discovery.Handle.IsCompleted -and $discovery.Progress.Found -lt 25000) 'Cancellation stops the discovery worker without waiting for the whole tree'
+
 Write-Host "PASS: MediaInfo suite complete ($script:Passed assertions). Artifacts: $OutputDirectory"

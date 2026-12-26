@@ -6,6 +6,7 @@ All notable changes to the Video Encoding Queue System.
 
 ## [2026-12-26] - Queue progress and collision safety
 
+- Folder jobs now include WebM. Decoder errors fail the encode even if the remaining frames could still make a playable MP4. Failed files stay queued after the other files finish.
 - A batch uses one settings dialog and one encoder session. The queue keeps missing, failed and unstarted inputs, including individual files from partially completed folders.
 - Queue edits and checkpoints preserve concurrent additions. A second runner cannot start while the first is encoding. Confirm clearing the displayed entries by pressing C again.
 

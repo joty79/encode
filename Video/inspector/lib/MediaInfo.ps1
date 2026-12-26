@@ -11,22 +11,56 @@ function Get-MediaInfoProbeArguments([string]$Path) {
     , @('-v', 'error', '-show_format', '-show_streams', '-show_chapters', '-of', 'json', $Path)
 }
 
-# Expands files and folders (folders recursively, media extensions only) into FileInfo items.
-# Returns @{ Files; Failures } where each failure is @{ Path; Error }.
-function Resolve-MediaInfoTargets([string[]]$Paths) {
+# Each folder is sorted independently so explicit paths, including repeats, retain their order.
+function Resolve-MediaInfoTargets([string[]]$Paths, [hashtable]$Progress = $null) {
+    $extensions = [Collections.Generic.HashSet[string]]::new([string[]]$script:MediaInfoExtensions, [StringComparer]::OrdinalIgnoreCase)
     $files = [Collections.Generic.List[IO.FileInfo]]::new()
     $failures = [Collections.Generic.List[object]]::new()
     foreach ($p in $Paths) {
+        if ($Progress -and $Progress.Cancelled) { return }
         if ([string]::IsNullOrWhiteSpace($p)) { continue }
-        if ([IO.File]::Exists($p)) { $files.Add([IO.FileInfo]::new($p)); continue }
-        if ([IO.Directory]::Exists($p)) {
-            $found = @([IO.DirectoryInfo]::new($p).EnumerateFiles('*', [IO.SearchOption]::AllDirectories) |
-                Where-Object { $script:MediaInfoExtensions -contains $_.Extension.ToLowerInvariant() } | Sort-Object FullName)
-            if (-not $found.Count) { $failures.Add(@{ Path = $p; Error = 'No media files in this folder.' }) }
-            foreach ($f in $found) { $files.Add($f) }
+        if ([IO.File]::Exists($p)) {
+            $files.Add([IO.FileInfo]::new($p))
+            if ($Progress) { $Progress.Found = $files.Count }
             continue
         }
-        $failures.Add(@{ Path = $p; Error = 'File or folder not found.' })
+        if (-not [IO.Directory]::Exists($p)) {
+            $failures.Add(@{ Path = $p; Error = 'File or folder not found.' })
+            continue
+        }
+
+        $found = [Collections.Generic.List[IO.FileInfo]]::new()
+        $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+        $pending.Push([IO.DirectoryInfo]::new($p))
+        $previousFailures = $failures.Count
+        while ($pending.Count) {
+            if ($Progress -and $Progress.Cancelled) { return }
+            $dir = $pending.Pop()
+            if ($Progress) { $Progress.Folders++ }
+            try {
+                foreach ($item in $dir.EnumerateFileSystemInfos()) {
+                    if ($Progress -and $Progress.Cancelled) { return }
+                    if ($item -is [IO.DirectoryInfo]) {
+                        # Never follow a nested junction or directory symlink back into the tree.
+                        if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Push($item) }
+                    } elseif ($extensions.Contains($item.Extension)) {
+                        $found.Add($item)
+                        if ($Progress) { $Progress.Found = $files.Count + $found.Count }
+                    }
+                }
+            } catch [IO.IOException], [UnauthorizedAccessException] {
+                $failures.Add(@{ Path = $dir.FullName; Error = $_.Exception.Message })
+            }
+        }
+        if (-not $found.Count -and $previousFailures -eq $failures.Count) {
+            $failures.Add(@{ Path = $p; Error = 'No media files in this folder.' })
+        }
+        $batch = $found.ToArray()
+        if ($batch.Length -gt 1) {
+            # Same case-insensitive, culture-aware FullName order as Sort-Object.
+            [Array]::Sort([string[]]$batch.FullName, $batch, [StringComparer]::CurrentCultureIgnoreCase)
+        }
+        $files.AddRange($batch)
     }
     @{ Files = $files.ToArray(); Failures = $failures.ToArray() }
 }

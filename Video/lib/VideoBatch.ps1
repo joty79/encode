@@ -31,7 +31,7 @@ function Get-VideoQueueItems {
 }
 
 function Get-VideoBatchExtensions {
-    '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.mpg', '.mpeg', '.vob', '.ts'
+    '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.mpg', '.mpeg', '.vob', '.ts', '.webm'
 }
 
 # Expand a folder once in the established extension order, without changing the caller's location.

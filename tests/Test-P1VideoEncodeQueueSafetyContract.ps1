@@ -58,6 +58,24 @@ function Get-FunctionDefinition {
 $videoScript = Get-ParsedScript -Path $videoEncoderPath
 $decodeParameter = $videoScript.Ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Decode' }
 Assert-Contract -Condition ($decodeParameter.DefaultValue.SafeGetValue() -ceq 'NVDEC') -Message 'Default to NVDEC for compatible inputs.'
+$eligibility = Get-FunctionDefinition -Ast $videoScript.Ast -Name 'Test-NvdecInput'
+$checkInput = [scriptblock]::Create($eligibility.Extent.Text + [Environment]::NewLine + 'Test-NvdecInput $args[0]')
+foreach ($codec in 'h264','hevc','vp9','av1') {
+    $stream = @{ codec_name = $codec; pix_fmt = 'yuv420p'; field_order = 'progressive' }
+    Assert-Contract (& $checkInput $stream) "Expected NVDEC for progressive $codec"
+    foreach ($override in @(
+        @{ field_order = 'bb' }, @{ pix_fmt = 'yuv420p10le' }, @{ pix_fmt = 'yuv444p' },
+        @{ color_transfer = 'smpte2084' }, @{ color_transfer = 'arib-std-b67' },
+        @{ side_data_list = @([pscustomobject]@{ rotation = -90 }) },
+        @{ tags = [pscustomobject]@{ ALPHA_MODE = '1' } }
+    )) {
+        $ineligible = $stream.Clone()
+        foreach ($key in $override.Keys) { $ineligible[$key] = $override[$key] }
+        Assert-Contract (-not (& $checkInput $ineligible)) "Unsafe GPU path for $codec and $($override.Keys)"
+    }
+    $stream.Remove('field_order')
+    Assert-Contract ((& $checkInput $stream) -eq ($codec -in 'vp9','av1')) "Unexpected handling of absent field order for $codec"
+}
 $queueScript = Get-ParsedScript -Path $queueRunnerPath
 $renderScript = Get-ParsedScript -Path (Join-Path $repoRoot 'Video\lib\VideoRender.ps1')
 
@@ -139,7 +157,7 @@ function ffprobe {
     $global:LASTEXITCODE = 0
     '{"streams":[{"codec_type":"video","width":640,"height":480,"r_frame_rate":"25/1","start_time":"0","duration":"10"},{"codec_type":"audio","codec_name":"aac","sample_rate":"48000","start_time":"0","duration":"10"}],"format":{"duration":"10"}}'
 }
-'@ + [Environment]::NewLine + $probeFunction.Extent.Text + [Environment]::NewLine + $audioFunction.Extent.Text + @'
+'@ + [Environment]::NewLine + $eligibility.Extent.Text + [Environment]::NewLine + $probeFunction.Extent.Text + [Environment]::NewLine + $audioFunction.Extent.Text + @'
 
 $info = Get-VideoInfo -InputPath $InputPath
 $analysisResult = Get-AudioSyncAnalysis -JsonObj $info.Probe

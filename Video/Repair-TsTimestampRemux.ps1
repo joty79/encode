@@ -46,7 +46,12 @@ param(
 
     [Parameter()]
     [ValidateRange(1, 4)]
-    [int]$ScanWorkers = 4
+    [int]$ScanWorkers = 4,
+
+    # Folder repair only. 0 = automatic, 1 = serial, 2 = two independent files.
+    [Parameter()]
+    [ValidateRange(0, 2)]
+    [int]$RemuxWorkers = 0
 )
 
 Set-StrictMode -Version Latest
@@ -131,6 +136,7 @@ function Write-Bad {
 }
 
 . (Join-Path -Path $PSScriptRoot -ChildPath 'lib\TsSourceCleanup.ps1')
+. (Join-Path -Path $PSScriptRoot -ChildPath 'lib\TsRemuxBatch.ps1')
 
 function Format-Seconds {
     param(
@@ -155,15 +161,27 @@ function Invoke-NativeChecked {
         [string[]]$CommandArgs,
 
         [Parameter(Mandatory = $true)]
-        [string]$Label
+        [string]$Label,
+
+        [switch]$Buffered
     )
 
+    # Native progress from several consoles would interleave. The parent
+    # reports batch progress and replays the complete per-file diagnostics.
+    if ($Buffered) { $CommandArgs = @($CommandArgs -ne '-stats') }
     Write-Step $Label
     Write-Host ('  {0} {1}' -f $Exe, ($CommandArgs -join ' '))
 
-    & $Exe @CommandArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Label failed with exit code $LASTEXITCODE."
+    if ($Buffered) {
+        $messages = @(& $Exe @CommandArgs 2>&1)
+        $code = $LASTEXITCODE
+        foreach ($message in $messages) { Write-Host "  $message" }
+    } else {
+        & $Exe @CommandArgs
+        $code = $LASTEXITCODE
+    }
+    if ($code -ne 0) {
+        throw "$Label failed with exit code $code."
     }
 }
 
@@ -559,7 +577,9 @@ function Invoke-TsTimestampRemux {
         [string]$InputPath,
 
         [Parameter()]
-        [string]$RequestedOutputPath
+        [string]$RequestedOutputPath,
+
+        [switch]$Buffered
     )
 
     $resolvedInputPath = (Resolve-Path -LiteralPath $InputPath).Path
@@ -576,7 +596,7 @@ function Invoke-TsTimestampRemux {
     $outputDirectory = [IO.Path]::GetDirectoryName($resolvedOutputPath)
     if (-not (Test-Path -LiteralPath $outputDirectory)) {
         if ($usingDefaultOutputPath) {
-            New-Item -ItemType Directory -Path $outputDirectory | Out-Null
+            [void][IO.Directory]::CreateDirectory($outputDirectory)
         } else {
             throw "Output directory does not exist: $outputDirectory"
         }
@@ -631,8 +651,8 @@ function Invoke-TsTimestampRemux {
     $candidate = Join-Path $outputDirectory ([guid]::NewGuid().ToString('N') + '.stage' + [IO.Path]::GetExtension($resolvedOutputPath))
 
     try {
-        Invoke-NativeChecked -Exe $Ffmpeg -Label 'Stage 1/2: TS/container to MKV copy remux' -CommandArgs @(
-            '-hide_banner',
+        Invoke-NativeChecked -Exe $Ffmpeg -Buffered:$Buffered -Label 'Stage 1/2: TS/container to MKV copy remux' -CommandArgs @(
+            '-hide_banner', '-nostdin',
             '-loglevel', 'error',
             '-stats',
             '-n',
@@ -643,7 +663,7 @@ function Invoke-TsTimestampRemux {
         )
 
         $finalArgs = @(
-            '-hide_banner',
+            '-hide_banner', '-nostdin',
             '-loglevel', 'error',
             '-stats',
             '-n',
@@ -662,7 +682,7 @@ function Invoke-TsTimestampRemux {
             $candidate
         )
 
-        Invoke-NativeChecked -Exe $Ffmpeg -Label 'Stage 2/2: MKV to MP4 copy remux with timestamp repair' -CommandArgs $finalArgs
+        Invoke-NativeChecked -Exe $Ffmpeg -Buffered:$Buffered -Label 'Stage 2/2: MKV to MP4 copy remux with timestamp repair' -CommandArgs $finalArgs
 
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf) -or
             (Get-Item -LiteralPath $candidate).Length -le 0) {
@@ -675,7 +695,7 @@ function Invoke-TsTimestampRemux {
         $verificationPassed = $false
         if (-not $NoVerify) {
             $verificationPassed = Invoke-NativeVerificationChecked -Exe $Ffmpeg -Label 'Verification: copy-mode remux read' -CommandArgs @(
-                '-hide_banner',
+                '-hide_banner', '-nostdin',
                 '-v', 'warning',
                 '-i', $candidate,
                 '-map', '0',
@@ -891,20 +911,7 @@ if ($targetItem.PSIsContainer) {
         return
     }
 
-    $failures = New-Object System.Collections.Generic.List[object]
-    foreach ($file in $tsFiles) {
-        try {
-            Invoke-TsTimestampRemux -Ffmpeg $ffmpeg -Ffprobe $ffprobe -InputPath $file.FullName
-        }
-        catch {
-            $failures.Add([pscustomobject]@{
-                File = $file.FullName
-                Error = $_.Exception.Message
-            }) | Out-Null
-            Write-Bad ('FAILED: {0}' -f $file.FullName)
-            Write-Host $_.Exception.Message -ForegroundColor Red
-        }
-    }
+    $failures = @(Invoke-TsRemuxBatch -Files $tsFiles -Ffmpeg $ffmpeg -Ffprobe $ffprobe)
 
     Write-Host ''
     Write-Host ('📊 Batch complete. Files: {0} | Failures: {1}' -f $tsFiles.Count, $failures.Count)

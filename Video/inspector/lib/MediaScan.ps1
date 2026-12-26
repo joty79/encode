@@ -3,6 +3,49 @@
 $script:MediaInfoLibrary = Join-Path $PSScriptRoot 'MediaInfo.ps1'
 $script:MediaScanLibrary = $PSCommandPath
 
+# Labels can be expensive on large trees. Prepare them alongside the sorted list.
+function New-MediaInfoEntries([IO.FileInfo[]]$Files, [string]$RootFolder, [hashtable]$Progress = $null) {
+    $entries = [object[]]::new($Files.Length)
+    for ($i = 0; $i -lt $Files.Length; $i++) {
+        if ($Progress -and $Progress.Cancelled) { return }
+        $file = $Files[$i]
+        $label = if ($RootFolder -and $file.FullName.StartsWith($RootFolder + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            $file.FullName.Substring($RootFolder.Length + 1)
+        } else { $file.Name }
+        $entries[$i] = @{ Key = [string]$i; File = $file; Search = $label; Info = $null; Cells = $null }
+    }
+    , $entries
+}
+
+# One discovery worker finishes before any probes start, including with -Jobs 1.
+function Start-MediaInfoDiscovery([string[]]$Paths, [string]$RootFolder) {
+    $progress = [hashtable]::Synchronized(@{ Folders = 0; Found = 0; Cancelled = $false })
+    $worker = {
+        param($Paths, $RootFolder, $Progress, $Library, $ScanLibrary)
+        $ErrorActionPreference = 'Stop'
+        . $Library
+        . $ScanLibrary
+        $result = Resolve-MediaInfoTargets $Paths $Progress
+        if (-not $Progress.Cancelled) {
+            $result.Entries = New-MediaInfoEntries $result.Files $RootFolder $Progress
+            $result
+        }
+    }
+    $ps = [powershell]::Create()
+    try {
+        [void]$ps.AddScript($worker).AddArgument($Paths).AddArgument($RootFolder).AddArgument($progress).
+            AddArgument($script:MediaInfoLibrary).AddArgument($script:MediaScanLibrary)
+        @{ PS = $ps; Progress = $progress; Handle = $ps.BeginInvoke() }
+    } catch { $ps.Dispose(); throw }
+}
+
+function Stop-MediaInfoDiscovery($Discovery) {
+    try {
+        $Discovery.Progress.Cancelled = $true
+        if (-not $Discovery.Handle.IsCompleted) { $Discovery.PS.Stop() }
+    } finally { $Discovery.PS.Dispose() }
+}
+
 function Get-MediaInfoDriveLimit([IO.FileInfo[]]$Files) {
     # Use the slowest source for a mixed list. Fallback for network or unknown media is 4.
     $limit = 8

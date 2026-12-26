@@ -1,6 +1,11 @@
 # Bounded FFmpeg/ffprobe pipeline. A slot owns one child process at a time.
 # Only this PowerShell thread handles input, publishes results or reports progress.
 
+function Get-AudioSsdLimit([int]$LogicalProcessors = [Environment]::ProcessorCount) {
+    # One file per pair of available CPU threads, capped at the menu's maximum.
+    [Math]::Clamp(($LogicalProcessors -shr 1), 1, 8)
+}
+
 function Get-AudioBatchLimit($Files, [int]$Jobs) {
     if ($Jobs) { return [Math]::Min($Files.Count, $Jobs) }
     if ($Files.Count -le 1) { return $Files.Count }
@@ -20,7 +25,7 @@ function Get-AudioBatchLimit($Files, [int]$Jobs) {
         }
     } catch { return 1 }
     if ($roots.Count) { return 1 }
-    [Math]::Min($Files.Count, [Math]::Min(4, [Environment]::ProcessorCount))
+    [Math]::Min($Files.Count, (Get-AudioSsdLimit))
 }
 
 function Get-AudioBatchInputs([string[]]$Paths, [string[]]$Extensions) {

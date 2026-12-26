@@ -4,6 +4,8 @@ All notable changes to this repo are recorded here.
 
 ## 2026-12-26
 
+- Video encoding stops on reported decoding errors, including errors during the CPU retry. Compatible HEVC, VP9 and AV1 sources join H.264 on NVDEC. Folder batches include WebM. Optional CUDA Lanczos resizing falls back to software scaling.
+- Media Inspector reports progress during folder discovery and accepts Q to cancel. SSD audio batches scale to eight jobs. TS folder remux supports two workers on NVMe and stays serial when deleting sources.
 - Media Inspector reads files in the background, prioritizes the selected row, and keeps terminal and JSON output ordered. Check Audio caps its worker pool at the number of files.
 - Video encoding reads each file's metadata once and computes its own GOP and aspect ratio. Compatible H.264 inputs use NVDEC by default with automatic CPU decode fallback. Two concurrent NVENC jobs are optional. The queue checks all targets first and saves progress after each group.
 - Audio conversion, still images and VTT support bounded parallel batches with serial fallback. Failed items and cancellations remain visible. Audio and video queues retain unfinished work.
