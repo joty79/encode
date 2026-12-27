@@ -197,6 +197,31 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
     $env:FFPROBE_TEST_MODE = 'noaudio'; $env:PATH = "$shim;$originalPath"
     $dir = Join-Path $root 'moved'
     Set-Content -LiteralPath (Join-Path $dir 'again.mp4') -Value 'x' -NoNewline
+    $startScreen = @(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory $dir -PreviewScreen discovery -Glyphs Unicode -PreviewWidth 70 -PreviewHeight 20)
+    $startText = Plain $startScreen
+    Check ($startScreen.Count -eq 20 -and $startText -match 'Finding video files' -and $startText -match 'Quit' -and
+        $startText -notmatch 'NO VIDEO FILES|all checked|Move') 'discovery frame offers Quit without reporting a premature result'
+    $stop = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory $dir -PreviewScreen discovery -PreviewKeys 'm,Enter,q'
+    Check ($stop -match 'QUIT after q' -and [IO.File]::Exists((Join-Path $dir 'again.mp4'))) 'M cannot move during discovery and Q exits'
+    $badPath = Join-Path $root 'missing-folder'
+    $badPreview = Plain @(& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory $badPath -PreviewScreen scan -Glyphs Unicode)
+    Check ($badPreview -match 'CANNOT OPEN THE FOLDER' -and $badPreview -notmatch 'NO VIDEO FILES') 'discovery reports folder failure separately from an empty result'
+
+    $checkDir = Join-Path $root 'discovery [test]'
+    [void][IO.Directory]::CreateDirectory((Join-Path $checkDir 'subfolder'))
+    foreach ($name in 'z.mp4','B.MKV','a.mp4','notes.txt','subfolder\ignore.mp4') {
+        [IO.File]::WriteAllText((Join-Path $checkDir $name), 'synthetic')
+    }
+    [IO.File]::SetAttributes((Join-Path $checkDir 'z.mp4'), [IO.FileAttributes]::Hidden)
+    $job = Start-AudioCheckDiscovery $checkDir 12
+    try {
+        $found = $job.PS.EndInvoke($job.Handle)[0]
+        Check ($found.Policy.Count -eq 3 -and ($found.Entries.File.Name -join ',') -ceq 'a.mp4,B.MKV,z.mp4') 'sorted discovery includes hidden files and ignores nested and unrelated files'
+        Check ($found.Lookup.Count -eq 3 -and [object]::ReferenceEquals($found.Lookup[$found.Entries[0].Key], $found.Entries[0])) 'worker returns shared entry identities'
+    } finally { Stop-AudioCheckDiscovery $job }
+    $job = Start-AudioCheckDiscovery $checkDir 1
+    Stop-AudioCheckDiscovery $job
+    Check ($job.Handle.IsCompleted) 'stopping discovery closes its runspace'
     function Preview([string]$Keys, [int]$W = 120, [int]$H = 30) {
         $lines = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $script -TargetDirectory $dir -PreviewScreen list -Glyphs Unicode -PreviewWidth $W -PreviewHeight $H -PreviewKeys $Keys
         , @($lines)
@@ -246,6 +271,14 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
     Check ((Get-AudioCheckParallelCount $dir 50 1).Count -eq 1) 'explicit serial fallback works on large batches'
     # Test the drive policy independently of this machine's actual mounts.
     & {
+        function Get-CimInstance($ClassName, $Property, $Namespace, $OperationTimeoutSec, $ErrorAction) {
+            if ($ClassName -eq 'MSFT_PhysicalDisk') {
+                @{ DeviceId = '12'; MediaType = @{ SSD = 4; HDD = 3; Unspecified = 0 }[$mockDrive]; BusType = 17 }
+            } elseif ($ClassName -eq 'MSFT_Partition') {
+                @{ DiskNumber = 12; DriveLetter = $dir[0] }
+            } else { throw 'Unexpected storage query' }
+        }
+        # Also cover standalone copies without the shared media storage helper.
         function Get-Partition { [pscustomobject]@{ DiskNumber = 12 } }
         function Get-PhysicalDisk { [pscustomobject]@{ DeviceId = '12'; MediaType = $mockDrive } }
         $mockDrive = 'SSD'

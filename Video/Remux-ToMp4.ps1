@@ -10,7 +10,7 @@
       Playback  An FFmpeg copy for watching: every picture and sound track MP4 can carry, text subtitles as MP4
                 text; sound MP4 cannot carry is converted to AAC (or dropped, your choice). Checked: tracks,
                 duration and a full read, not packet by packet.
-    The plan shows at once (FFmpeg reads the file in a second); Avidemux's answer arrives while you look at it.
+    The interactive menu accepts Q while ffprobe reads the file. Avidemux checks the plan separately.
     The source is never changed. Output: <name>.remux.mp4 (then -2, -3...).
 
     UI: pinned ClaudeTui template (lib\ClaudeTui.psm1). Canonical source: D:\Users\joty79\scripts\ClaudeTui.
@@ -28,6 +28,9 @@
 .PARAMETER Playback
     Automation: use the playback remux (FFmpeg). Sound MP4 cannot carry is converted to AAC unless -DropAudio.
 
+.PARAMETER SerialProbe
+    Finish the initial file probe before opening the interactive menu (diagnostic fallback).
+
 .PARAMETER PreviewScreen
     Test hook: render one screen to stdout and exit. -PreviewEngine sets Avidemux's answer for it.
 #>
@@ -39,6 +42,7 @@ param(
     [switch]$PlanOnly,
     [switch]$Playback,
     [switch]$DropAudio,
+    [switch]$SerialProbe,
     [ValidateSet('Auto', 'Nerd', 'Unicode', 'Ascii')][string]$Glyphs = 'Auto',
     [ValidateSet('plan', 'run', 'result')][string]$PreviewScreen,
     [ValidateSet('checking', 'ok', 'refused', 'unavailable')][string]$PreviewEngine = 'checking',
@@ -54,12 +58,12 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'lib\RemuxEngine.ps1')
-. (Join-Path $PSScriptRoot 'lib\RemuxPlayback.ps1')
+. "$PSScriptRoot\lib\RemuxEngine.ps1"
+. "$PSScriptRoot\lib\RemuxPlayback.ps1"
 
 $script:ExitCode = 0
-$Ffmpeg = (Get-Command ffmpeg -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
-$Ffprobe = (Get-Command ffprobe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+$Ffmpeg = $ExecutionContext.InvokeCommand.GetCommand('ffmpeg', [Management.Automation.CommandTypes]::Application)
+$Ffprobe = $ExecutionContext.InvokeCommand.GetCommand('ffprobe', [Management.Automation.CommandTypes]::Application)
 $Ffmpeg = if ($Ffmpeg) { $Ffmpeg.Source } else { $null }
 $Ffprobe = if ($Ffprobe) { $Ffprobe.Source } else { $null }
 $PhaseNames = @{ open = 'Opening'; probe = 'Reading'; picture = 'Copying the picture (Avidemux)'; copy = 'Copying'; check = 'Checking every packet'; cancelling = 'Stopping'; plan = 'Planning' }
@@ -146,7 +150,10 @@ function Invoke-PlainVerified([string]$Source) {
 }
 
 $source = $null
-try { $source = (Resolve-Path -LiteralPath $InputFile -ErrorAction Stop).Path } catch { }
+try {
+    $source = if ([IO.Path]::IsPathFullyQualified($InputFile)) { [IO.Path]::GetFullPath($InputFile) }
+              else { (Resolve-Path -LiteralPath $InputFile -ErrorAction Stop).Path }
+} catch { }
 $interactive = -not ($Yes -or $PlanOnly -or $Playback) -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
 if (-not $interactive -and -not $PreviewScreen) {
     try {
@@ -164,10 +171,14 @@ if (-not $interactive -and -not $PreviewScreen) {
 # ================================================================================================================
 # Interactive (ClaudeTui)
 # ================================================================================================================
-Import-Module (Join-Path $PSScriptRoot 'lib\ClaudeTui.psm1') -Force
-Initialize-TuiGlyphs -Mode $Glyphs
-$G = $TuiGlyph
-$Dash = if ((Get-TuiGlyphMode) -eq 'Ascii') { '-' } else { '—' }
+# Dot-source in the dispatcher scope so the renderer and key handlers share the module.
+function Initialize-RemuxScreen {
+    Import-Module "$PSScriptRoot\lib\ClaudeTui.psm1" -Force
+    Initialize-TuiGlyphs -Mode $Glyphs
+    $G = $TuiGlyph
+    $Dash = if ((Get-TuiGlyphMode) -eq 'Ascii') { '-' } else { '—' }
+    $S.Scroll = New-TuiScroll
+}
 
 $S = @{
     Screen = 'plan'; Source = $source; Fatal = $null
@@ -177,7 +188,7 @@ $S = @{
     ConvertAudio = $true
     Mode = ''; RunJob = $null; RunStarted = $null; RunPhase = ''; RunPercent = 0; Cancelling = $false
     Result = $null                                                # @{ Outcome; Title; Rows; Accent }
-    Scroll = (New-TuiScroll); Toast = $null; ToastUntil = [datetime]::MinValue
+    Scroll = $null; Probe = $null; PlanShown = $false; Toast = $null; ToastUntil = [datetime]::MinValue
 }
 function Show-Toast([string]$Text) { $S.Toast = $Text; $S.ToastUntil = [datetime]::Now.AddSeconds(4) }
 function Safe([string]$Text) { ConvertTo-TuiSafeText $Text -SingleLine }
@@ -504,7 +515,7 @@ function Get-Chips {
 }
 
 function Get-Screen([int]$Width, [int]$Height) {
-    $name = if ($S.Source) { Split-Path -Leaf $S.Source } else { $InputFile }
+    $name = if ($S.Source) { [IO.Path]::GetFileName($S.Source) } else { $InputFile }
     $header = @((TuiGradient "  $($G.Video)  REMUX TO MP4" $Width), (TuiFit " $(TuiBold Text (Safe $name))$(if ($S.EngineBuild) { TuiPaint Dim "  $($G.Sep)  Avidemux $($S.EngineBuild)" })" $Width), '')
     $chips = Get-Chips
     $status = if ($S.Toast -and [datetime]::Now -lt $S.ToastUntil) { TuiPaint Teal $S.Toast } else { '' }
@@ -547,6 +558,7 @@ function Invoke-Key([ConsoleKeyInfo]$Key) {
 
 # ---- preview hook -----------------------------------------------------------------------------------------------
 if ($PreviewScreen) {
+    . Initialize-RemuxScreen
     $S.Plan = Get-PlaybackPlan $Ffprobe $S.Source
     switch ($PreviewEngine) {
         'ok' {
@@ -571,17 +583,42 @@ if ($PreviewScreen) {
 # ---- interactive session ----------------------------------------------------------------------------------------
 $failure = $null
 $TestQueue = [Collections.Generic.Queue[string]]::new()
-foreach ($k in @($TestKeys -split ',' | Where-Object { $_ })) { $TestQueue.Enqueue($k) }
+foreach ($k in $TestKeys.Split(',', [StringSplitOptions]::RemoveEmptyEntries)) { $TestQueue.Enqueue($k) }
 try {
-    if (-not $S.Source -or -not (Test-Path -LiteralPath $S.Source -PathType Leaf)) { $S.Fatal = "Not a file: $InputFile"; $script:ExitCode = 3 }
+    if (-not $S.Source -or -not [IO.File]::Exists($S.Source)) { $S.Fatal = "Not a file: $InputFile"; $script:ExitCode = 3 }
     elseif (-not $Ffmpeg -or -not $Ffprobe) { $S.Fatal = 'FFmpeg and FFprobe must be on PATH.'; $script:ExitCode = 3 }
+    elseif ($SerialProbe) {
+        $S.Plan = Get-PlaybackPlan $Ffprobe $S.Source
+        if (-not $S.Plan.Info.Ok) { $script:ExitCode = 3 }
+    } else {
+        # Overlap the one native probe with UI startup. Only a completed plan enables actions.
+        $S.Probe = Start-PlaybackProcess $Ffprobe (Get-MediaInfoProbeArguments $S.Source)
+    }
+    . Initialize-RemuxScreen
     Start-TuiSession -Title 'Remux to MP4'
-    Invoke-TuiLoop -Render { param($w, $h) Get-Screen $w $h } -OnPoll {
+    Invoke-TuiLoop -Render {
+        param($w, $h)
+        Get-Screen $w $h
+        # Do not let the Avidemux runtime check delay the first usable playback screen.
+        $S.PlanShown = $null -ne $S.Plan
+    } -OnPoll {
         $changed = $false
         if (-not $S.Fatal) {
-            if (-not $S.Plan) { $S.Plan = Get-PlaybackPlan $Ffprobe $S.Source; if (-not $S.Plan.Info.Ok) { $script:ExitCode = 3 }; $changed = $true }
-            elseif ($S.Plan.Info.Ok -and $S.Screen -eq 'plan') { if (Update-Engine) { $changed = $true } }
-            if ($S.Screen -eq 'run') { $null = Update-Run; $changed = $true }
+            if ($S.Probe) {
+                $result = Receive-PlaybackProbe $S.Probe
+                if ($result) {
+                    Stop-PlaybackProcess $S.Probe
+                    $S.Probe = $null
+                    $S.Plan = Get-PlaybackPlan $Ffprobe $S.Source -Probe $result
+                    if (-not $S.Plan.Info.Ok) { $script:ExitCode = 3 }
+                    $changed = $true
+                }
+            } elseif ($S.PlanShown -and $S.Plan.Info.Ok -and $S.Screen -eq 'plan') { if (Update-Engine) { $changed = $true } }
+            if ($S.Screen -eq 'run') {
+                # Animation refreshes progress. Forcing a frame every poll starves the Esc key.
+                $null = Update-Run
+                if ($S.Screen -ne 'run') { $changed = $true }
+            }
             if ($S.Lock) { Close-IdleRemuxRuntime }
         }
         if ($S.Toast -and [datetime]::Now -ge $S.ToastUntil) { $S.Toast = $null; $changed = $true }
@@ -595,6 +632,7 @@ try {
 } catch {
     $failure = $_
 } finally {
+    if ($S.Probe) { Stop-PlaybackProcess $S.Probe }
     if ($S.RunJob) { Stop-Run; if ($S.Mode -eq 'verified') { try { $null = Complete-RemuxEngine $S.RunJob } catch { } } }
     if ($S.EngineJob) {
         $planProcess = $S.EngineJob.Process
@@ -607,7 +645,7 @@ try {
     if ($S.InitJob) { Remove-Job $S.InitJob -Force -ErrorAction SilentlyContinue }
     Exit-RemuxRuntimeLock $S.Lock
     if ($S.Work -and (Test-Path -LiteralPath $S.Work)) { Remove-Item -LiteralPath $S.Work -Recurse -Force -ErrorAction SilentlyContinue }
-    Stop-TuiSession
+    if ($S.Scroll) { Stop-TuiSession }
 }
 if ($failure) {
     Write-Host "Remux stopped: $($failure.Exception.Message)" -ForegroundColor Red

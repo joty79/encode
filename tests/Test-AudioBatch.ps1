@@ -38,6 +38,28 @@ function Get-DecodedHash([string]$Path) {
 Assert-AudioTest ((Get-AudioSsdLimit 16) -eq 8 -and (Get-AudioSsdLimit 32) -eq 8) 'Auto allows at most eight jobs on a 16-thread or larger CPU'
 Assert-AudioTest ((Get-AudioSsdLimit 1) -eq 1 -and (Get-AudioSsdLimit 7) -eq 3 -and (Get-AudioSsdLimit 8) -eq 4) 'Auto scales down on smaller CPUs'
 & {
+    # The first stream shown in the menu controls the default for the whole queue.
+    $scan = [IO.Directory]::CreateDirectory((Join-Path $work 'order [1]')).FullName
+    foreach ($name in 'A.wav', 'b.mkv', 'Z.MP4', 'a.MkV', 'A.txt', 'hidden.mp4') {
+        [IO.File]::WriteAllText((Join-Path $scan $name), 'fixture')
+    }
+    [IO.File]::SetAttributes((Join-Path $scan 'hidden.mp4'), [IO.FileAttributes]::Hidden)
+    [void][IO.Directory]::CreateDirectory((Join-Path $scan 'folder.mp4'))
+    $ext = @('.mp4', '.mkv', '.wav')
+    $direct = Join-Path $scan 'A.wav'
+    $ordered = @(Get-AudioBatchInputs @($scan, $direct) $ext)
+    $names = @(foreach ($entry in $ordered) { [IO.Path]::GetFileName($entry.Path) })
+    Assert-AudioTest (($names -join ',') -ceq 'Z.MP4,a.MkV,b.mkv,A.wav') 'Folder discovery preserves video-first, extension and name order and skips hidden, duplicate and unsupported entries'
+    Push-Location -LiteralPath $scan
+    try {
+        $relative = @(Get-AudioBatchInputs @('A.wav', 'hidden.mp4', 'missing.wav') $ext)
+        Assert-AudioTest ($relative.Count -eq 3 -and $relative[0].Path -eq $direct -and $relative[0].Size -eq 7 -and
+            $relative[1].Error -and $relative[2].Error) 'Relative inputs use the current PowerShell folder and hidden or missing paths stay in the retry list'
+    } finally { Pop-Location }
+    $explicit = @(Get-AudioBatchInputs @($direct, $scan) $ext)
+    Assert-AudioTest ($explicit.Count -eq 4 -and $explicit[0].Path -eq $direct) 'Direct entries keep their queue position before a later folder'
+}
+& {
     # Local stubs keep the storage policy test independent of the test machine.
     function Get-CimInstance($ClassName, $Property, $Namespace, $OperationTimeoutSec, $ErrorAction) {
         if ($ClassName -eq 'MSFT_PhysicalDisk') {

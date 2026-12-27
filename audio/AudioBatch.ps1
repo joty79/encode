@@ -59,17 +59,35 @@ function Get-AudioBatchInputs([string[]]$Paths, [string[]]$Extensions) {
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($path in $Paths) {
         try {
-            $entry = Get-Item -LiteralPath $path -ErrorAction Stop
-            if ($entry.PSIsContainer) {
+            # Explorer supplies absolute filesystem paths. Keep provider resolution for relative inputs.
+            $full = if ([IO.Path]::IsPathFullyQualified($path)) { $path }
+                    else { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path) }
+            $entry = [IO.FileInfo]::new($full)
+            # Reuse the cached attributes, size and timestamp for direct files.
+            $attributes = $entry.Attributes
+            if ($attributes -eq -1) { throw 'Input is missing or inaccessible.' }
+            if ($attributes -band [IO.FileAttributes]::Hidden) { throw 'Input is hidden.' }
+            if ($attributes -band [IO.FileAttributes]::Directory) {
+                $directory = [IO.DirectoryInfo]::new($full)
                 # One directory enumeration. Preserve the legacy video-first extension order
                 # because the first input determines the default output format.
-                $files = @(Get-ChildItem -LiteralPath $entry.FullName -File -ErrorAction Stop |
-                    Where-Object { $_.Extension -in $Extensions } |
-                    Sort-Object { [array]::IndexOf($Extensions, $_.Extension.ToLowerInvariant()) }, Name)
+                $byExtension = @{}
+                foreach ($ext in $Extensions) { $byExtension[$ext] = [Collections.Generic.List[IO.FileInfo]]::new() }
+                foreach ($file in $directory.EnumerateFiles()) {
+                    if ($file.Attributes -band [IO.FileAttributes]::Hidden) { continue }
+                    $group = $byExtension[$file.Extension]
+                    if ($null -ne $group) { $group.Add($file) }
+                }
+                $files = @(foreach ($ext in $Extensions) {
+                    $group = $byExtension[$ext]
+                    if ($group.Count -gt 1) { $group | Sort-Object Name }
+                    elseif ($group.Count) { $group[0] }
+                })
                 if (-not $files.Count) { throw 'No supported files in this folder.' }
-            } elseif ($entry.Extension -in $Extensions) {
+            } else {
+                if ($entry.Extension -notin $Extensions) { throw "Unsupported file format $($entry.Extension)." }
                 $files = @($entry)
-            } else { throw "Unsupported file format $($entry.Extension)." }
+            }
             foreach ($file in $files) {
                 if ($seen.Add($file.FullName)) {
                     @{ Path = $file.FullName; Error = ''; Success = $false; Info = $null

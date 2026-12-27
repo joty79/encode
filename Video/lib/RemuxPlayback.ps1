@@ -6,7 +6,7 @@
 # MP4 text (styling is lost); picture subtitles, data and cover art are dropped. Every decision is in the plan with its
 # reason. The result is checked (tracks, duration, a full read without errors), not packet by packet.
 Set-StrictMode -Version Latest
-. (Join-Path $PSScriptRoot '..\inspector\lib\MediaInfo.ps1')
+. "$PSScriptRoot\..\inspector\lib\MediaInfo.ps1"
 
 $script:PlaybackVideoCopy = @('h264', 'hevc', 'av1', 'vp9', 'mpeg4', 'mpeg2video', 'mpeg1video', 'mjpeg')
 $script:PlaybackAudioCopy = @('aac', 'mp3', 'mp2', 'ac3', 'eac3', 'opus', 'flac', 'alac', 'dts')
@@ -50,14 +50,14 @@ function Get-PlaybackStreamDetail($s) {
 
 # Reads the source and decides every stream. Returns @{ Ok; Why; Info (MediaInfo model); Streams; Target; NeedBytes;
 # ConvertCount; Source }. Streams: @{ Index; Type; Codec; Label; Detail; Action (copy|aac|text|drop); Why }.
-function Get-PlaybackPlan([string]$Ffprobe, [string]$Source) {
+function Get-PlaybackPlan([string]$Ffprobe, [string]$Source, [hashtable]$Probe = $null) {
     Set-StrictMode -Off
     $file = [IO.FileInfo]::new($Source)
-    $probe = Invoke-MediaInfoProbe $Ffprobe $file.FullName
-    $info = ConvertTo-MediaInfo $file $probe.ExitCode $probe.Stdout $probe.Stderr
+    if (-not $Probe) { $Probe = Invoke-MediaInfoProbe $Ffprobe $file.FullName }
+    $info = ConvertTo-MediaInfo $file $Probe.ExitCode $Probe.Stdout $Probe.Stderr
     $plan = @{ Ok = $false; Why = ''; Info = $info; Streams = @(); Target = $null; NeedBytes = [long]($file.Length * 1.05); ConvertCount = 0; Source = $file.FullName }
     if (-not $info.Ok) { $plan.Why = "The file cannot be read: $($info.Error)"; return $plan }
-    $data = $probe.Stdout | ConvertFrom-Json
+    $data = $Probe.Stdout | ConvertFrom-Json
     $streams = foreach ($s in @($data.streams)) {
         $type = [string]$s.codec_type; $codec = [string]$s.codec_name
         $label = if ($type -in 'video', 'audio', 'subtitle') { Get-MediaCodecName $type $s } else { (Get-Culture).TextInfo.ToTitleCase($type) }
@@ -114,10 +114,35 @@ function Start-PlaybackProcess([string]$Exe, [string[]]$Arguments) {
     foreach ($x in $Arguments) { $psi.ArgumentList.Add($x) }
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
     $p = [Diagnostics.Process]::Start($psi)
-    $null = $p.StandardOutput.ReadToEndAsync()
-    @{ Process = $p; Err = $p.StandardError.ReadToEndAsync() }
+    try {
+        @{ Process = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync()
+           Timer = [Diagnostics.Stopwatch]::StartNew() }
+    } catch {
+        Stop-PlaybackProcess @{ Process = $p }
+        throw
+    }
+}
+
+# Return the same result as Invoke-MediaInfoProbe, or nothing while the process or its pipes are busy.
+function Receive-PlaybackProbe([hashtable]$Job, [int]$TimeoutSeconds = 60) {
+    if ($Job.Process.HasExited -and $Job.Out.IsCompleted -and $Job.Err.IsCompleted) {
+        return @{ ExitCode = $Job.Process.ExitCode; Stdout = $Job.Out.Result; Stderr = $Job.Err.Result.Trim() }
+    }
+    if ($Job.Timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+        return @{ ExitCode = -1; Stdout = ''; Stderr = "ffprobe did not finish within $TimeoutSeconds seconds." }
+    }
+}
+
+function Stop-PlaybackProcess([hashtable]$Job) {
+    $p = $Job.Process
+    try {
+        if (-not $p.HasExited) { $p.Kill($true); [void]$p.WaitForExit(2000) }
+    } catch [InvalidOperationException] {
+        # The probe may finish between HasExited and Kill.
+    } finally { $p.Dispose() }
 }
 
 # Starts the copy. Returns a job for Update-PlaybackRemux / Stop-PlaybackRemux / Complete-PlaybackRemux.

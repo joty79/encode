@@ -4,6 +4,9 @@ All notable changes to this repo are recorded here.
 
 ## 2026-12-27
 
+- Remux to MP4 accepts Q during the initial probe, shows the playback plan before checking the Avidemux runtime and keeps Esc responsive while copying. Use `-SerialProbe` for the previous startup order.
+- Check Audio discovers files and selects the drive's worker limit in the background. Video Queue batches row output and refreshes local path status with R. Enter still checks every queued path before encoding.
+- Audio Encode overlaps the first probe with FFmpeg discovery, keeps early key presses and groups folder entries by extension in the original selection order.
 - Encode Video opens the menu using field-order metadata and runs the NVENC check alongside the input probe. Press I for an optional interlace scan. MPG, MPEG and VOB keep automatic detection for QTGMC.
 - Media Inspector overlaps single-file probing with the first screen and shows the results without the folder view's redraw delay.
 - Check Audio verifies file identity across both probes and the final no-overwrite move. Changed or unverifiable files stay in place. Press R to rescan failed moves. Idle scan workers now wait for work.

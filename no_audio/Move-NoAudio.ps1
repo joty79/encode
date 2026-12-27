@@ -42,7 +42,7 @@ param(
     [switch]$Move,
     [ValidateRange(0, 32)][int]$Jobs = 0,
     [ValidateSet('Auto', 'Nerd', 'Unicode', 'Ascii')][string]$Glyphs = 'Auto',
-    [ValidateSet('list', 'loading', 'file', 'scan')][string]$PreviewScreen,
+    [ValidateSet('list', 'loading', 'file', 'scan', 'discovery')][string]$PreviewScreen,
     [int]$PreviewWidth = 120,
     [int]$PreviewHeight = 34,
     [int]$PreviewIndex = 0,
@@ -52,16 +52,19 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\AudioCheck.ps1')
 
-$ffprobeCommand = Get-Command ffprobe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-$Ffprobe = if ($ffprobeCommand) { $ffprobeCommand.Source } else { $null }
-
+$Ffprobe = $null
 $folderError = $null
 $Folder = $null
 $files = @()
+$interactive = -not $NonInteractive -and -not $Move -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
+$discover = if ($PreviewScreen) { $PreviewScreen -in 'scan','discovery' } else { $interactive }
 try {
     $Folder = Resolve-AudioCheckDirectory $TargetDirectory
-    if (-not [IO.Directory]::Exists($Folder)) { throw "Folder not found: $Folder" }
-    $files = Get-AudioCheckFiles $Folder
+    if (-not $discover) {
+        if (-not [IO.Directory]::Exists($Folder)) { throw "Folder not found: $Folder" }
+        $files = Get-AudioCheckFiles $Folder
+        $Ffprobe = Get-AudioCheckProbePath
+    }
 } catch { $folderError = $_.Exception.Message }
 
 # ---- non-interactive: the three groups as text, honest exit code ----------------------------
@@ -70,7 +73,6 @@ $parallel = Get-AudioCheckParallelCount -Folder $Folder -FileCount $files.Count 
 $MaxJobs = $parallel.Count
 $ProbeTimeoutSeconds = 60
 
-$interactive = -not $NonInteractive -and -not $Move -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
 if (-not $interactive -and -not $PreviewScreen) {
     if ($folderError) { Write-Warning $folderError; exit 1 }
     Write-Output "Check Audio: $Folder ($($files.Count) video file$(if ($files.Count -ne 1) { 's' }))"
@@ -119,9 +121,9 @@ $G = $TuiGlyph
 $Dash = if ((Get-TuiGlyphMode) -eq 'Ascii') { '-' } else { '—' }
 
 # Group is kept with the result and Item caches the list row, so a frame never re-derives them.
-$entries = @(foreach ($file in $files) { @{ Key = $file.FullName; File = $file; Result = $null; Group = 'Pending'; Item = $null; Moved = $null; MoveError = $null } })
-$byKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
-foreach ($e in $entries) { $byKey[$e.Key] = $e; $e.Item = @{ Key = $e.Key; Search = $e.File.Name; Cells = $null; Entry = $e } }
+$listData = New-AudioCheckEntries $files
+$entries = $listData.Entries
+$byKey = $listData.Lookup
 
 $Tabs = @(
     @{ Id = 'All'; Label = 'All'; Accent = 'Violet' }
@@ -130,6 +132,7 @@ $Tabs = @(
     @{ Id = 'Error'; Label = 'Errors'; Accent = 'Red' }
 )
 $S = @{
+    Discovery = $null
     Screen = 'list'; Tab = 'All'; Current = $null; Confirm = $false
     Sel = (New-TuiSelection); ListScroll = (New-TuiScroll); FileScroll = (New-TuiScroll)
     Toast = $null; ToastUntil = [datetime]::MinValue
@@ -166,6 +169,35 @@ function Get-ToMove {
 }
 
 # ---- background reading: worker threads (lib\AudioCheck.ps1 scanner) --------------------------
+function Start-Discovery {
+    if (-not $folderError) { $S.Discovery = Start-AudioCheckDiscovery $Folder $Jobs }
+}
+
+function Update-Discovery {
+    $job = $S.Discovery
+    if (-not $job.Handle.IsCompleted) { return $false }
+    try {
+        $data = $job.PS.EndInvoke($job.Handle)[0]
+        if (-not $data) { throw 'Folder scan stopped before returning a list.' }
+    } catch {
+        $script:folderError = $_.Exception.Message
+        return $true
+    } finally {
+        Stop-AudioCheckDiscovery $job
+        $S.Discovery = $null
+    }
+    $script:Ffprobe = $data.Ffprobe
+    $script:entries = $data.Entries
+    $script:byKey = $data.Lookup
+    $script:parallel = $data.Policy
+    $script:MaxJobs = $parallel.Count
+    $script:Scanner = Start-AudioCheckScanner $Ffprobe $MaxJobs $ProbeTimeoutSeconds
+    $script:Waiting = $entries.Count
+    # Initial rows are already pending. Only retries need Request-Check.
+    foreach ($entry in $entries) { $Scanner.Todo.Add($entry.Key) }
+    return $true
+}
+
 function Request-Check($Entry) {
     $Entry.MoveError = $null
     if ($null -eq $Scanner) {  # previews: read it now, on this thread
@@ -180,6 +212,7 @@ function Request-Check($Entry) {
 # Takes finished results (a bounded number per turn, so a key never waits long) and returns
 # $true when the screen should be redrawn: at most every $ProbeFrameMilliseconds while reading.
 function Update-Probes {
+    if ($S.Discovery) { return Update-Discovery }
     if ($null -eq $Scanner) { return $false }
     foreach ($d in (Receive-AudioCheckResults $Scanner 50)) {
         $e = Get-Entry $d.Path
@@ -198,7 +231,9 @@ function Update-Probes {
     $true
 }
 
-function Stop-Probes { Stop-AudioCheckScanner $Scanner }
+function Stop-Probes {
+    try { Stop-AudioCheckDiscovery $S.Discovery } finally { Stop-AudioCheckScanner $Scanner }
+}
 
 # ---- text pieces --------------------------------------------------------------------------------
 function Safe([string]$Text) { ConvertTo-TuiSafeText $Text -SingleLine }
@@ -382,6 +417,11 @@ function Get-Chips($Stats) {
 }
 
 function Get-Screen([int]$Width, [int]$Height) {
+    if ($S.Discovery -or $PreviewScreen -eq 'discovery') {
+        $heading = TuiGradient "  $($G.Audio)  CHECK AUDIO" $Width
+        $body = TuiPaint Violet "  $(TuiSpinner)  Finding video files"
+        return New-TuiFrame -Width $Width -Height $Height -Header @($heading,'') -Body @($body) -Chips @((TuiChip 'Q' 'Quit' 'Red')) -Scroll $S.FileScroll
+    }
     $leaf = if ($Folder) { Split-Path $Folder -Leaf } else { '' }
     $name = Safe $(if ($leaf) { $leaf } elseif ($Folder) { $Folder } else { $TargetDirectory })
     $identity = "$(TuiBold Text $name)$(TuiPaint Dim "  $($G.Sep)  $($entries.Count) video file$(if ($entries.Count -ne 1) { 's' })")"
@@ -505,11 +545,10 @@ if ($PreviewScreen -eq 'scan') {
     # The real background scan and the loop's poll/draw work, without a terminal: prints the time,
     # the longest single turn of the screen's thread, and the last frame.
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
-    $Scanner = Start-AudioCheckScanner $Ffprobe $MaxJobs $ProbeTimeoutSeconds
     try {
-        foreach ($e in $entries) { Request-Check $e }
+        Start-Discovery
         $sw = [Diagnostics.Stopwatch]::StartNew(); $longest = 0.0; $frames = 0; $slow = [Collections.Generic.List[string]]::new()
-        while ($script:Waiting -gt 0 -or $S.ProbeDirty) {
+        while ($S.Discovery -or $script:Waiting -gt 0 -or $S.ProbeDirty) {
             $t = $sw.Elapsed.TotalMilliseconds
             $poll = Update-Probes; $tp = $sw.Elapsed.TotalMilliseconds - $t
             if ($poll) { [void](Get-Screen $PreviewWidth $PreviewHeight); $frames++ }
@@ -543,19 +582,17 @@ if ($PreviewScreen) {
 # ---- interactive session --------------------------------------------------------------------------
 $failure = $null
 try {
-    $Scanner = Start-AudioCheckScanner $Ffprobe $MaxJobs $ProbeTimeoutSeconds
-    foreach ($e in $entries) { Request-Check $e }
     Start-TuiSession -Title 'Check Audio'
+    Start-Discovery
     Invoke-TuiLoop -Render { param($w, $h) Get-Screen $w $h } -OnPoll {
         $changed = Update-Probes
         if ($S.Toast -and [datetime]::Now -ge $S.ToastUntil) { $S.Toast = $null; $changed = $true }
         $changed
-    } -Animate { $script:Waiting -gt 0 } -TickMilliseconds 250 -OnKey { param($key) Invoke-Key $key }
+    } -Animate { $S.Discovery -or $script:Waiting -gt 0 } -TickMilliseconds 250 -PollFrameMilliseconds 0 -OnKey { param($key) Invoke-Key $key }
 } catch {
     $failure = $_
 } finally {
-    Stop-TuiSession
-    Stop-Probes
+    try { Stop-TuiSession } finally { Stop-Probes }
 }
 if ($failure) {
     Write-Host "Check Audio stopped: $($failure.Exception.Message)" -ForegroundColor Red

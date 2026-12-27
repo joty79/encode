@@ -17,7 +17,9 @@ Import-Module (Join-Path $root 'Video\lib\ClaudeTui.psm1') -Force
 $script:Passed = 0
 function Assert-That($Condition, [string]$Message) { if (-not $Condition) { throw "ASSERT: $Message" }; $script:Passed++; Write-Host "PASS: $Message" }
 function Invoke-Fixture([string[]]$Arguments) { & ffmpeg -hide_banner -loglevel error -nostdin -n @Arguments; if ($LASTEXITCODE -ne 0) { throw "Fixture FFmpeg exit $LASTEXITCODE" } }
-function Invoke-Remux([string[]]$Arguments) { $o = & pwsh -NoProfile -File $script @Arguments 2>&1; @{ Code = $LASTEXITCODE; Text = ($o | Out-String) } }
+$privatePaths = @('-InstalledDir', (Join-Path $OutputDirectory 'uninstalled'), '-RuntimeRoot', (Join-Path $OutputDirectory 'runtime'),
+    '-RecordStore', (Join-Path $OutputDirectory 'fixture.ini'), '-BuildsJson', (Join-Path $OutputDirectory 'fixture.json'))
+function Invoke-Remux([string[]]$Arguments) { $o = & pwsh -NoProfile -File $script @privatePaths @Arguments 2>&1; @{ Code = $LASTEXITCODE; Text = ($o | Out-String) } }
 function Get-Plain([string]$Line) { $Line -replace "`e\[[0-9;?]*[A-Za-z]", '' -replace "`e\][^\a]*\a", '' }
 $ff = (Get-Command ffmpeg).Source; $fp = (Get-Command ffprobe).Source
 
@@ -60,6 +62,28 @@ Invoke-Fixture @('-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=2'
 
 # ---- playback plan -------------------------------------------------------------------------------------------
 $plan = Get-PlaybackPlan $fp $mkv
+$probe = Start-PlaybackProcess $fp (Get-MediaInfoProbeArguments $mkv)
+try {
+    do {
+        $result = Receive-PlaybackProbe $probe
+        if (-not $result) { Start-Sleep -Milliseconds 10 }
+    } until ($result)
+    # A bad executable here would fail if planning tried to read the input twice.
+    $asyncPlan = Get-PlaybackPlan 'unused' $mkv -Probe $result
+    Assert-That ($asyncPlan.Ok -and $asyncPlan.Target -eq $plan.Target -and
+        ($asyncPlan.Streams.Action -join ',') -eq ($plan.Streams.Action -join ',') -and
+        ($asyncPlan.Streams.Detail -join ',') -ceq ($plan.Streams.Detail -join ',')) 'One asynchronous probe gives the same plan and track details'
+} finally { Stop-PlaybackProcess $probe }
+
+$slow = Start-PlaybackProcess (Get-Process -Id $PID).Path @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30')
+$childId = $slow.Process.Id
+try {
+    Assert-That ($null -eq (Receive-PlaybackProbe $slow)) 'An unfinished probe returns immediately without a plan'
+    $timeout = Receive-PlaybackProbe $slow -TimeoutSeconds 0
+    $failed = Get-PlaybackPlan 'unused' $mkv -Probe $timeout
+    Assert-That (-not $failed.Ok -and -not $failed.Info.Ok -and $failed.Info.Error -match 'did not finish') 'A probe timeout cannot enable playback'
+} finally { Stop-PlaybackProcess $slow }
+Assert-That (-not (Get-Process -Id $childId -ErrorAction SilentlyContinue)) 'Closing a pending probe stops its process'
 $by = @{}; foreach ($st in $plan.Streams) { $by[$st.Index] = $st }
 Assert-That ($plan.Ok -and $by[0].Action -eq 'copy' -and $by[1].Action -eq 'copy') 'H.264 picture and AAC sound are copied'
 Assert-That ($by[2].Action -eq 'aac' -and $plan.ConvertCount -eq 1) 'PCM sound is planned as AAC conversion'
@@ -93,7 +117,7 @@ Start-Sleep -Milliseconds 300; Stop-PlaybackRemux $job
 Assert-That ($job.Cancelled -and -not (Test-Path -LiteralPath $job.Temp)) 'Cancel stops FFmpeg and removes the partial file'
 
 # ---- frames --------------------------------------------------------------------------------------------------------
-function Get-Frame([string[]]$Arguments) { @(& pwsh -NoProfile -File $script @Arguments) }
+function Get-Frame([string[]]$Arguments) { @(& pwsh -NoProfile -File $script @privatePaths @Arguments) }
 foreach ($glyphs in 'Nerd', 'Ascii') {
     foreach ($size in @(@(120, 34), @(100, 30), @(80, 30), @(60, 20))) {
         foreach ($case in @(@('plan', 'checking'), @('plan', 'ok'), @('plan', 'refused'), @('plan', 'unavailable'), @('run', 'ok'), @('result', 'ok'))) {

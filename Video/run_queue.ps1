@@ -81,30 +81,68 @@ function Save-VideoQueueProgress {
     } finally { $writeLock.Dispose() }
 }
 
-# ===============================
-# DETECT CURRENT FOLDER
-# ===============================
-if (-not $CurrentFolder) {
-    # Fallback to current working directory
-    $CurrentFolder = (Get-Location).Path
+# Display only. Never contact UNC roots, mapped shares or removable media while
+# drawing the menu. Enter always runs the real preflight on the original paths.
+function Get-VideoQueuePathNote([string]$Path, [hashtable]$FixedDrives) {
+    if ($Path -match '^[a-z]:[\\/]') {
+        $root = [IO.Path]::GetPathRoot($Path)
+        if (-not $FixedDrives.ContainsKey($root)) {
+            try { $FixedDrives[$root] = [IO.DriveInfo]::new($root).DriveType -eq [IO.DriveType]::Fixed }
+            catch { $FixedDrives[$root] = $false }
+        }
+        if ($FixedDrives[$root]) {
+            if ([IO.File]::Exists($Path) -or [IO.Directory]::Exists($Path)) { return '' }
+            return 'Missing path'
+        }
+    }
+    'Check deferred to Enter'
 }
 
-# Ensure full path
-if (-not [System.IO.Path]::IsPathRooted($CurrentFolder)) {
-    $CurrentFolder = Join-Path (Get-Location) $CurrentFolder
+# Keep the original numbering in both menus. Only the main menu shows path notes.
+function Write-VideoQueueRows([string[]]$Items, $Notes, [hashtable]$FixedDrives) {
+    $text = [Text.StringBuilder]::new()
+    $number = $name = $parent = $warning = $reset = ''
+    if ($Host.UI.SupportsVirtualTerminal -and $PSStyle -and $PSStyle.OutputRendering -ne 'PlainText') {
+        $number = $PSStyle.Foreground.White
+        $name = $PSStyle.Foreground.BrightCyan
+        $parent = $PSStyle.Foreground.BrightBlack
+        $warning = $PSStyle.Foreground.BrightYellow
+        $reset = $PSStyle.Reset
+    }
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        $path = $Items[$i]
+        $leaf = [IO.Path]::GetFileName($path)
+        if (-not $leaf) { $leaf = $path }
+        $folder = [IO.Path]::GetDirectoryName($path)
+        [void]$text.AppendLine("$number$($i + 1)) $name$leaf$parent  [$folder]$reset")
+        if ($null -ne $Notes) {
+            if (-not $Notes.ContainsKey($path)) { $Notes[$path] = Get-VideoQueuePathNote $path $FixedDrives }
+            if ($Notes[$path]) { [void]$text.AppendLine("$warning     $($Notes[$path])$reset") }
+        }
+        if ($text.Length -ge 16384) {
+            Write-Host $text.ToString() -NoNewline
+            [void]$text.Clear()
+        }
+    }
+    if ($text.Length) { Write-Host $text.ToString() -NoNewline }
 }
 
-# Normalize path (resolve to full path)
-# 🔸 FIX: LiteralPath
-if (Test-Path -LiteralPath $CurrentFolder) {
-    $CurrentFolder = (Resolve-Path -LiteralPath $CurrentFolder).Path
+# Normalize the Explorer argument lexically, without opening a network share.
+if (-not $CurrentFolder) { $CurrentFolder = $PWD.Path }
+if ($CurrentFolder -match '^[A-Za-z]:"?$') { $CurrentFolder = $CurrentFolder.Substring(0, 2) + '\' }
+if (-not [IO.Path]::IsPathFullyQualified($CurrentFolder)) {
+    $CurrentFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CurrentFolder)
 }
+$CurrentFolder = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($CurrentFolder))
+$currentName = [IO.Path]::GetFileName($CurrentFolder)
+if (-not $currentName) { $currentName = $CurrentFolder }
+$notes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+$fixedDrives = @{}
 
 # ===============================
 # PRECHECKS
 # ===============================
-# 🔸 FIX: LiteralPath
-if (-not (Test-Path -LiteralPath $encoder)) {
+if (-not [IO.File]::Exists($encoder)) {
     Write-Host "Encoder script not found:" -ForegroundColor Red
     Write-Host $encoder
     Read-Host "Press ENTER to exit"
@@ -122,7 +160,7 @@ while ($true) {
     $inQueue = $items -contains $CurrentFolder
     
     # 🔸 NEW: Check for Errors
-    $hasErrors = Test-Path -LiteralPath $errorLog
+    $hasErrors = [IO.File]::Exists($errorLog)
 
     # Missing entries must be visible and editable. Preflight retains them for retry.
     $validItems = $items
@@ -149,22 +187,12 @@ while ($true) {
         Write-Host " Total items: $($validItems.Count)" -ForegroundColor Gray
         Write-Host ""
         
-        $i = 1
-        foreach ($p in $validItems) {
-            $basename = Split-Path $p -Leaf
-            $parent = Split-Path $p -Parent
-            
-            Write-Host ("{0}) " -f $i) -ForegroundColor Gray -NoNewline
-            Write-Host $basename -ForegroundColor Cyan -NoNewline
-            Write-Host "  [$parent]" -ForegroundColor DarkGray
-            if (-not (Test-Path -LiteralPath $p)) { Write-Host "     Missing path" -ForegroundColor Yellow }
-            $i++
-        }
+        Write-VideoQueueRows $validItems $notes $fixedDrives
     }
     
     Write-Host ""
     Write-Host "Current folder: " -ForegroundColor DarkGray -NoNewline
-    Write-Host (Split-Path $CurrentFolder -Leaf) -ForegroundColor Cyan -NoNewline
+    Write-Host $currentName -ForegroundColor Cyan -NoNewline
     if ($inQueue) {
         Write-Host " (IN QUEUE)" -ForegroundColor Green
     }
@@ -187,7 +215,7 @@ while ($true) {
         Write-Host "Press NUMPAD [-] to REMOVE current folder" -ForegroundColor Yellow
     }
     
-    Write-Host "Press R to REFRESH queue" -ForegroundColor Cyan
+    Write-Host "Press R to REFRESH queue and check local paths" -ForegroundColor Cyan
     Write-Host "Press C to CLEAR queue" -ForegroundColor Red
     
     # 🔸 NEW: Log Option
@@ -264,15 +292,7 @@ while ($true) {
             Write-Host " Total items: $($items.Count)" -ForegroundColor Gray
             Write-Host ""
             
-            for ($i = 0; $i -lt $items.Count; $i++) {
-                $p = $items[$i]
-                $basename = Split-Path $p -Leaf
-                $parent = Split-Path $p -Parent
-                
-                Write-Host ("{0}) " -f ($i + 1)) -ForegroundColor Gray -NoNewline
-                Write-Host $basename -ForegroundColor Cyan -NoNewline
-                Write-Host "  [$parent]" -ForegroundColor DarkGray
-            }
+            Write-VideoQueueRows $items
             
             Write-Host ""
             Write-Host "Type " -ForegroundColor DarkGray -NoNewline
@@ -321,7 +341,7 @@ while ($true) {
 
                             # Show confirmation
                             Write-Host "Removed: " -ForegroundColor Yellow -NoNewline
-                            Write-Host (Split-Path $removedItem -Leaf) -ForegroundColor Red
+                            Write-Host ([IO.Path]::GetFileName($removedItem)) -ForegroundColor Red
                             Start-Sleep -Milliseconds 700
                             break  # Refresh display
                         }
@@ -360,7 +380,8 @@ while ($true) {
         # Return to main menu (loop continues)
     }
     elseif ($key.KeyChar -in 'r', 'R') {
-        # Manual refresh - just loop continue
+        $notes.Clear()
+        $fixedDrives.Clear()
         continue
     }
 }

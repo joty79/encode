@@ -5,13 +5,13 @@ param(
     [switch]$NoPause,
     [ValidateRange(0, 8)][int]$Jobs = 0,
     [ValidateSet('extract', 'aac', 'mp3', 'ac3', 'flac', 'wav', 'opus')][string]$Format,
-    [string]$QueueDirectory = (Join-Path $PSScriptRoot 'queue'),
+    [string]$QueueDirectory = [IO.Path]::Combine($PSScriptRoot, 'queue'),
     [Parameter(DontShow)][hashtable]$RunState
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'AudioBatch.ps1')
-$batchSettingsFile = Join-Path $QueueDirectory 'batch_settings.json'
+. "$PSScriptRoot\AudioBatch.ps1"
+$batchSettingsFile = [IO.Path]::Combine($QueueDirectory, 'batch_settings.json')
 $videoExtensions = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.mpg', '.mpeg',
     '.vob', '.webm', '.flv', '.m2ts', '.ts')
 $audioExtensions = @('.aac', '.mp3', '.flac', '.wav', '.ogg', '.opus',
@@ -188,7 +188,49 @@ function Get-FormatDescription {
     }
 }
 
-function Read-AudioSettings($First, $Type, $Count, $Choice, $Jobs) {
+function Resolve-AudioTool([string]$Name) {
+    $app = $ExecutionContext.InvokeCommand.GetCommand($Name, [Management.Automation.CommandTypes]::Application)
+    if (-not $app) { throw "Required tool missing from PATH: $Name" }
+    return $app.Source
+}
+
+function Read-AudioSettings($First, $Type, $Count, $Choice, $Jobs, $Tools) {
+    # Keep the first probe outside the batch scheduler. While it runs, resolve
+    # the encoder and retain menu keys that would otherwise be consumed as progress input.
+    $child = $null
+    try {
+        try { $child = Start-AudioChild $First Probe $Tools $Choice }
+        catch { $First.Error = $_.Exception.Message }
+        Write-Host 'Reading the first audio stream...  Esc  Stop' -ForegroundColor Cyan
+        $Tools.Encoder = Resolve-AudioTool ffmpeg
+        $keys = [Collections.Generic.Queue[ConsoleKeyInfo]]::new()
+        if ($child) {
+            $nextUpdate = 5
+            while (-not $child.Process.WaitForExit(20)) {
+                if ($child.Started.Elapsed.TotalSeconds -ge 60) {
+                    $First.Error = 'Probe timed out after 60 seconds.'
+                    break
+                }
+                if ($child.Started.Elapsed.TotalSeconds -ge $nextUpdate) {
+                    Write-Host "Still reading audio... $nextUpdate s    Esc  Stop" -ForegroundColor DarkGray
+                    $nextUpdate += 5
+                }
+                if ([Console]::KeyAvailable) {
+                    $key = [Console]::ReadKey($true)
+                    if ($key.Key -eq 'Escape' -or ($key.Key -eq 'C' -and ($key.Modifiers -band [ConsoleModifiers]::Control))) {
+                        throw [OperationCanceledException]::new('Cancelled.')
+                    }
+                    $keys.Enqueue($key)
+                }
+            }
+            if (-not $First.Error) {
+                try { Complete-AudioChild $child $Choice }
+                catch { $First.Error = $_.Exception.Message }
+            }
+        }
+    } finally {
+        if ($child) { Stop-AudioChild $child.Process }
+    }
     $choices = if ($Type -eq 'video') { @('extract', 'aac', 'mp3', 'ac3', 'flac', 'wav', 'opus') }
                else { @('aac', 'mp3', 'ac3', 'flac', 'wav', 'opus') }
     while ($true) {
@@ -199,14 +241,14 @@ function Read-AudioSettings($First, $Type, $Count, $Choice, $Jobs) {
             Write-Host "$Count files, same format for all.  J  Parallel jobs: $label" -ForegroundColor Cyan
         }
         Write-Host "0  Default format    Enter  Start    Esc  Cancel" -ForegroundColor Gray
-        $key = [Console]::ReadKey($true)
+        $key = if ($keys.Count) { $keys.Dequeue() } else { [Console]::ReadKey($true) }
         if ($key.Key -eq 'Enter') { return @{ Format = $Choice; Jobs = $Jobs } }
         if ($key.Key -eq 'Escape' -or ($key.Key -eq 'C' -and ($key.Modifiers -band [ConsoleModifiers]::Control))) {
             throw [OperationCanceledException]::new('Cancelled.')
         }
         if ($key.Key -eq 'J' -and $Count -gt 1) {
             Write-Host "0  Auto    1  Serial    2-8  Parallel    Esc  Back" -ForegroundColor Yellow
-            $selection = [Console]::ReadKey($true)
+            $selection = if ($keys.Count) { $keys.Dequeue() } else { [Console]::ReadKey($true) }
             if ($selection.KeyChar -match '^[0-8]$') { $Jobs = [int][string]$selection.KeyChar }
         } elseif ($key.KeyChar -match '^[0-6]$' -and [int][string]$key.KeyChar -lt $choices.Count) {
             $Choice = $choices[[int][string]$key.KeyChar]
@@ -225,20 +267,16 @@ try {
         $previousCtrlC = [Console]::TreatControlCAsInput
         [Console]::TreatControlCAsInput = $true
     }
-    $tools = @{
-        Probe = (Get-Command ffprobe -CommandType Application | Select-Object -First 1).Source
-        Encoder = (Get-Command ffmpeg -CommandType Application | Select-Object -First 1).Source
-    }
+    $tools = @{ Probe = (Resolve-AudioTool ffprobe) }
+    if ($Batch) { $tools.Encoder = Resolve-AudioTool ffmpeg }
     $items = @(Get-AudioBatchInputs $InputFile ($videoExtensions + $audioExtensions))
-    $valid = @($items | Where-Object { -not $_.Error })
+    $valid = @(foreach ($item in $items) { if (-not $item.Error) { $item } })
     if ($valid.Count) {
         $first = $valid[0]
         $inputType = if ([IO.Path]::GetExtension($first.Path) -in $videoExtensions) { 'video' } else { 'audio' }
         if (-not $Format) { $Format = if ($inputType -eq 'video') { 'extract' } else { 'aac' } }
         if (-not $Batch) {
-            Write-Host 'Reading the first audio stream...' -ForegroundColor Cyan
-            Invoke-AudioBatchPhase @($first) Probe $tools $Format 1
-            $settings = Read-AudioSettings $first $inputType $valid.Count $Format $Jobs
+            $settings = Read-AudioSettings $first $inputType $valid.Count $Format $Jobs $tools
             $Format = $settings.Format
             $Jobs = $settings.Jobs
             [void][IO.Directory]::CreateDirectory($QueueDirectory)

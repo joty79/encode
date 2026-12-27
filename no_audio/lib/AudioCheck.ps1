@@ -14,9 +14,15 @@ function Resolve-AudioCheckDirectory([string]$TargetDirectory) {
 
 # Video files directly inside $Folder (not recursive, like the original tool), sorted by name.
 function Get-AudioCheckFiles([string]$Folder) {
-    , @(Get-ChildItem -LiteralPath $Folder -File -Force -ErrorAction Stop |
-            Where-Object { $script:AudioCheckExtensions -contains $_.Extension.ToLowerInvariant() } |
-            Sort-Object Name)
+    $files = foreach ($file in [IO.DirectoryInfo]::new($Folder).EnumerateFiles()) {
+        if ($file.Extension -in $script:AudioCheckExtensions) { $file }
+    }
+    , @($files | Sort-Object Name)
+}
+
+function Get-AudioCheckProbePath {
+    $probe = Get-Command ffprobe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($probe) { $probe.Source }
 }
 
 <#
@@ -35,9 +41,17 @@ function Get-AudioCheckParallelCount([string]$Folder, [int]$FileCount = [int]::M
     try {
         $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Folder))
         if ($root -notmatch '^([A-Za-z]):\\$') { return @{ Count = $fallback; Drive = 'network' } }
-        $part = Get-Partition -DriveLetter $Matches[1] -ErrorAction Stop
-        $disk = Get-PhysicalDisk -ErrorAction Stop | Where-Object DeviceId -eq ([string]$part.DiskNumber) | Select-Object -First 1
-        switch ([string]$disk.MediaType) {
+        $storage = [IO.Path]::Combine($PSScriptRoot, '..\..\lib\MediaStorage.ps1')
+        if ([IO.File]::Exists($storage)) {
+            . $storage
+            $kind = (Get-MediaStorageMap -Roots @($root))[$root].Kind
+        } else {
+            # Standalone copies without the shared storage library.
+            $part = Get-Partition -DriveLetter $Matches[1] -ErrorAction Stop
+            $disk = Get-PhysicalDisk -ErrorAction Stop | Where-Object DeviceId -eq ([string]$part.DiskNumber) | Select-Object -First 1
+            $kind = [string]$disk.MediaType
+        }
+        switch ($kind) {
             'SSD' { return @{ Count = $ssd; Drive = 'SSD' } }
             'HDD' { return @{ Count = 3; Drive = 'HDD' } }
         }
@@ -201,6 +215,45 @@ function Invoke-AudioCheckProbe([AllowNull()][string]$Ffprobe, [string]$Path, [i
       Stop-AudioCheckScanner      stop taking paths and kill running ffprobe
 #>
 $script:AudioCheckLibPath = $PSCommandPath
+
+# The entries and lookup cross the runspace boundary together, only when complete.
+function New-AudioCheckEntries($Files) {
+    $entries = [object[]]::new($Files.Count)
+    $lookup = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $Files.Count; $i++) {
+        $file = $Files[$i]
+        $entry = @{ Key = $file.FullName; File = $file; Result = $null; Group = 'Pending'; Item = $null; Moved = $null; MoveError = $null }
+        $entry.Item = @{ Key = $entry.Key; Search = $file.Name; Cells = $null; Entry = $entry }
+        $entries[$i] = $entry
+        $lookup[$entry.Key] = $entry
+    }
+    @{ Entries = $entries; Lookup = $lookup }
+}
+
+function Start-AudioCheckDiscovery([string]$Folder, [int]$Jobs) {
+    $worker = {
+        param($Library, $Folder, $Jobs)
+        $ErrorActionPreference = 'Stop'
+        . $Library
+        if (-not [IO.Directory]::Exists($Folder)) { throw "Folder not found: $Folder" }
+        $files = Get-AudioCheckFiles $Folder
+        $data = New-AudioCheckEntries $files
+        $data.Ffprobe = Get-AudioCheckProbePath
+        $data.Policy = Get-AudioCheckParallelCount $Folder $files.Count $Jobs
+        $data
+    }
+    $ps = [powershell]::Create()
+    try {
+        [void]$ps.AddScript($worker).AddArgument($script:AudioCheckLibPath).AddArgument($Folder).AddArgument($Jobs)
+        @{ PS = $ps; Handle = $ps.BeginInvoke() }
+    } catch { $ps.Dispose(); throw }
+}
+
+function Stop-AudioCheckDiscovery($Discovery) {
+    if ($null -eq $Discovery) { return }
+    try { if (-not $Discovery.Handle.IsCompleted) { $Discovery.PS.Stop() } }
+    finally { $Discovery.PS.Dispose() }
+}
 
 function Start-AudioCheckScanner([AllowNull()][string]$Ffprobe, [int]$Workers, [int]$TimeoutSeconds = 60, [bool]$CanMove = $true) {
     if ($Workers -lt 1) { return $null }
