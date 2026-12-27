@@ -154,9 +154,11 @@ function Update-Probes {
     $changed = $false
     foreach ($done in (Receive-MediaInfoResults $S.Scanner)) {
         Complete-Entry $S.Entries[$done.Index] $done.Info
-        $changed = $true
+        # Repaint the selected file immediately. The 150 ms animation tick
+        # refreshes other rows in batches instead of drawing once per probe.
+        if ($focus -and $done.Index -eq [int]$focus) { $changed = $true }
     }
-    if (-not $S.Reading) { Stop-Probes }
+    if (-not $S.Reading) { Stop-Probes; $changed = $true }
     $changed
 }
 
@@ -516,19 +518,17 @@ if ($PreviewScreen) {
 $failure = $null
 try {
     Start-TuiSession -Title 'Media Info'
-    $pollFrameMs = 150
     if ($discover) { $S.Discovery = Start-MediaInfoDiscovery $Paths $rootFolder }
     elseif ($Paths.Count -eq 1 -and $S.Entries.Count -eq 1) {
         # Overlap the single probe with drawing Reading. Update-Probes still waits
-        # for that frame. Show its one result without the list's redraw delay.
+        # for that frame before showing the result.
         $S.Scanner = Start-MediaInfoScan $Ffprobe $S.Targets.Files $Jobs
-        $pollFrameMs = 0
     }
     Invoke-TuiLoop -Render { param($w, $h) Get-Screen $w $h } -OnPoll {
         $changed = Update-Probes
         if ($S.Toast -and [datetime]::Now -ge $S.ToastUntil) { $S.Toast = $null; $changed = $true }
         $changed
-    } -Animate { $S.Discovery -or $S.Reading -gt 0 } -TickMilliseconds 150 -PollFrameMilliseconds $pollFrameMs -OnKey { param($key) Invoke-Key $key }
+    } -Animate { $S.Discovery -or $S.Reading -gt 0 } -TickMilliseconds 150 -PollFrameMilliseconds 0 -OnKey { param($key) Invoke-Key $key }
 } catch {
     $failure = $_
 } finally {

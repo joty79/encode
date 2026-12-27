@@ -71,7 +71,7 @@ function Test-H264NvencAvailable {
             $process = [Diagnostics.Process]::Start($start)
             return @{ Process = $process; ErrorText = $process.StandardError.ReadToEndAsync() }
         } catch {
-            if ($process) { Stop-NvencProbe $process }
+            if ($process) { Stop-VideoProbeProcess $process }
             # Fall back to the original synchronous probe if launch failed.
             return
         }
@@ -82,10 +82,10 @@ function Test-H264NvencAvailable {
     return ($ffmpegExitCode -eq 0)
 }
 
-function Stop-NvencProbe($Process) {
+function Stop-VideoProbeProcess($Process) {
     try {
         if (-not $Process.HasExited) { $Process.Kill(); [void]$Process.WaitForExit(1000) }
-    } catch { Write-Verbose "NVENC probe cleanup: $($_.Exception.Message)" }
+    } catch { Write-Verbose "Video probe cleanup: $($_.Exception.Message)" }
     finally { $Process.Dispose() }
 }
 
@@ -361,12 +361,73 @@ function Test-NvdecInput {
         ($Video.codec_name -in 'vp9','av1' -and (!$Video['field_order'] -or $Video['field_order'] -eq 'unknown')))
 }
 
+# One local file ahead. Keep probing optional and separate from render slots:
+# the queue owner still rechecks the input and publishes in the usual way.
+function Start-VideoReadAhead($File) {
+    if ($SerialProbe -or $PSVersionTable.PSVersion.Major -lt 7 -or (Test-QTGMCExtension $File.Extension)) { return }
+    $proc = $guard = $limit = $null
+    $path = $File.FullName
+    if ($path -notmatch '^[a-z]:[\\/]') { return }
+    try {
+        $root = [IO.Path]::GetPathRoot($path)
+        if ([IO.DriveInfo]::new($root).DriveType -ne [IO.DriveType]::Fixed) { return }
+        $app = $ExecutionContext.InvokeCommand.GetCommand('ffprobe', [Management.Automation.CommandTypes]::Application)
+        if (-not $app) { return }
+        $start = [Diagnostics.ProcessStartInfo]::new($app.Source)
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.StandardOutputEncoding = $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+        foreach ($arg in (Get-VideoInfo $path -ArgumentsOnly)) { $start.ArgumentList.Add($arg) }
+        # A same-size replacement could keep the old timestamp. Protect the
+        # input only briefly, even if the current render stalls. The timer
+        # calls Dispose in .NET without needing a PowerShell runspace.
+        $guard = [IO.File]::OpenHandle($path, 'Open', 'Read', 'Read')
+        $limit = [Threading.CancellationTokenSource]::new()
+        $registration = $limit.Token.Register([Action]::CreateDelegate([Action], $guard, 'Dispose'))
+        $limit.CancelAfter(3000)
+        $proc = [Diagnostics.Process]::Start($start)
+        @{ Path = $path; Guard = $guard; Limit = $limit; Registration = $registration; Process = $proc
+           Out = $proc.StandardOutput.ReadToEndAsync(); Err = $proc.StandardError.ReadToEndAsync() }
+    } catch {
+        if ($limit) { $limit.Dispose() }
+        if ($guard) { $guard.Dispose() }
+        if ($proc) { Stop-VideoProbeProcess $proc }
+        # A failed launch falls back to the synchronous path. A probe that ran
+        # and rejected the media is an input failure and is never retried here.
+        Write-Verbose "Could not start the next metadata probe. $($_.Exception.Message)"
+    }
+}
+
+function Stop-VideoReadAhead($Job) {
+    $Job.Limit.Dispose()
+    $Job.Guard.Dispose()
+    Stop-VideoProbeProcess $Job.Process
+}
+
 function Get-VideoInfo {
-    param([string]$InputPath)
+    param([string]$InputPath, [switch]$ArgumentsOnly, $ProbeJob)
 
     $entries = 'stream=codec_type,codec_name,start_time,duration,sample_rate,width,height,r_frame_rate,sample_aspect_ratio,display_aspect_ratio,pix_fmt,field_order,color_transfer:stream_side_data=rotation:stream_tags=alpha_mode'
-    $raw = & ffprobe -v error -show_entries $entries -show_entries format=duration,bit_rate -of json $InputPath
-    $ffprobeExitCode = $LASTEXITCODE
+    $probeArgs = @('-v','error','-show_entries',$entries,'-show_entries','format=duration,bit_rate','-of','json',$InputPath)
+    if ($ArgumentsOnly) { return $probeArgs }
+    if ($ProbeJob) {
+        if ($ProbeJob.Path -cne $InputPath) { throw 'Unexpected metadata probe input.' }
+        # An expired result is unusable even if the path and timestamps match.
+        # Claim the guard atomically before handing any metadata to the planner.
+        while (-not $ProbeJob.Limit.IsCancellationRequested) {
+            if ($ProbeJob.Process.WaitForExit(100)) { break }
+        }
+        if ($ProbeJob.Limit.IsCancellationRequested -or -not $ProbeJob.Registration.Unregister()) { return }
+        $ffprobeExitCode = $ProbeJob.Process.ExitCode
+        $raw = $ProbeJob.Out.GetAwaiter().GetResult()
+        $diagnostic = $ProbeJob.Err.GetAwaiter().GetResult().Trim()
+        if ($diagnostic) { Write-Host $diagnostic -ForegroundColor Yellow }
+    } else {
+        $raw = & ffprobe @probeArgs
+        $ffprobeExitCode = $LASTEXITCODE
+    }
     if ($ffprobeExitCode -ne 0) {
         return @{ Succeeded = $false; ExitCode = $ffprobeExitCode; Error = "ffprobe failed with exit code $ffprobeExitCode." }
     }
@@ -552,11 +613,11 @@ try {
 
     if ($probeJob) {
         $nvencAvailable = $probeJob.Process.WaitForExit(5000) -and $probeJob.Process.ExitCode -eq 0
-    } else {
+    } elseif (-not $Batch) {
         $nvencAvailable = Test-H264NvencAvailable
     }
 } finally {
-    if ($probeJob) { Stop-NvencProbe $probeJob.Process }
+    if ($probeJob) { Stop-VideoProbeProcess $probeJob.Process }
 }
 
 function Get-ResizeDisplay {
@@ -853,12 +914,6 @@ else {
     }
 }
 
-$activeEncoder = Get-ActiveEncoder
-if ($encoderPreference -eq "nvenc" -and -not $nvencAvailable) {
-    Write-Host "NVENC was requested but is unavailable. Falling back to x264 CRF $x264CRF." -ForegroundColor Yellow
-}
-
-
 # ===============================
 # Build a fresh plan per file. Reuse preview data only for the same unchanged input.
 # ===============================
@@ -998,7 +1053,21 @@ function Wait-VideoSlot([switch]$Drain) {
 
 $pool = $null
 $pending = [Collections.Generic.List[object]]::new()
+$readAhead = $null
 try {
+    if ($Batch) {
+        # Read saved settings before touching the driver. CPU-only batches do
+        # not need the GPU at all. For Auto/NVENC, overlap the two native probes.
+        $nvencAvailable = $false
+        if ($encoderPreference -ne 'x264') {
+            $readAhead = Start-VideoReadAhead $files[0]
+            $nvencAvailable = Test-H264NvencAvailable
+        }
+    }
+    $activeEncoder = Get-ActiveEncoder
+    if ($encoderPreference -eq 'nvenc' -and -not $nvencAvailable) {
+        Write-Host "NVENC was requested but is unavailable. Falling back to x264 CRF $x264CRF." -ForegroundColor Yellow
+    }
     for ($i = $previewIndex; $i -lt $files.Count; $i++) {
         # Release either slot as soon as its render finishes. Drain both before
         # idet/QTGMC so a long analysis cannot delay an earlier checkpoint.
@@ -1010,6 +1079,12 @@ try {
                 # A failed optional scan does not make a non-QTGMC file unencodable.
                 $detection = if ($interlaceInfo -and $interlaceInfo.Succeeded) { $interlaceInfo }
                 $job = New-VideoPlan $f $vi $detection
+            } elseif ($readAhead) {
+                try {
+                    $preview = Get-VideoInfo $f.FullName -ProbeJob $readAhead
+                    if ($preview) { $job = New-VideoPlan $f $preview }
+                } finally { Stop-VideoReadAhead $readAhead; $readAhead = $null }
+                if (-not $preview) { $job = New-VideoPlan $f }
             } else {
                 $job = New-VideoPlan $f
             }
@@ -1029,6 +1104,12 @@ try {
                 Write-Warning 'Cannot start video workers. Continuing serially.'
             }
         }
+        # Only the two-slot GPU path and short CPU batches benefited in testing.
+        # Skip speculative I/O during long renders and deinterlacing.
+        if ($i + 1 -lt $files.Count -and -not $job.Avs -and $job.Duration -gt 0 -and $job.Duration -le 60 -and
+            (($pool -and $job.Parallel) -or $activeEncoder -eq 'x264')) {
+            $readAhead = Start-VideoReadAhead $files[$i + 1]
+        }
         if ($pool -and $job.Parallel) {
             if (Start-VideoRender $pool $pending $job $renderLibrary) { continue }
             $Jobs = 1
@@ -1038,6 +1119,7 @@ try {
     }
     Wait-VideoSlot -Drain
 } finally {
+    if ($readAhead) { Stop-VideoReadAhead $readAhead }
     foreach ($task in $pending) { $task.PS.Dispose() }
     if ($pool) { $pool.Dispose() }
 }

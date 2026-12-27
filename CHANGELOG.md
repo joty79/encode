@@ -4,6 +4,10 @@ All notable changes to this repo are recorded here.
 
 ## 2026-12-27
 
+- Encode Video collects large folders with fewer filesystem calls and preserves presentation timestamps on uneven frame intervals and delayed video. Short local batches can probe one file ahead. Use `-SerialProbe` to disable this. Saved x264 batches skip NVENC discovery.
+- Playback remux checks the planned codecs and duration alongside a full packet read before publishing. Esc cancels verification, `-SerialProbe` runs the checks in sequence, changed inputs invalidate the plan and `-PlanOnly` takes precedence over `-Yes`.
+- Parallel audio conversions with more queued tracks than workers start longer tracks earlier, preserving slow-disk queues and retry order. Check Audio reuses the visible list and counters and checks for cancellation before further silent-track work.
+- Media Inspector displays the selected file's metadata as soon as it arrives and batches other row updates.
 - Remux to MP4 accepts Q during the initial probe, shows the playback plan before checking the Avidemux runtime and keeps Esc responsive while copying. Use `-SerialProbe` for the previous startup order.
 - Check Audio discovers files and selects the drive's worker limit in the background. Video Queue batches row output and refreshes local path status with R. Enter still checks every queued path before encoding.
 - Audio Encode overlaps the first probe with FFmpeg discovery, keeps early key presses and groups folder entries by extension in the original selection order.

@@ -73,6 +73,12 @@ try {
     Assert-That ($asyncPlan.Ok -and $asyncPlan.Target -eq $plan.Target -and
         ($asyncPlan.Streams.Action -join ',') -eq ($plan.Streams.Action -join ',') -and
         ($asyncPlan.Streams.Detail -join ',') -ceq ($plan.Streams.Detail -join ',')) 'One asynchronous probe gives the same plan and track details'
+    $snapshot = [IO.FileInfo]::new((Join-Path $OutputDirectory 'changing.mkv'))
+    [IO.File]::Copy($mkv, $snapshot.FullName)
+    $snapshot.Refresh()
+    [IO.File]::AppendAllText($snapshot.FullName, 'changed')
+    $stale = Get-PlaybackPlan 'unused' $snapshot -Probe $result
+    Assert-That (-not $stale.Ok -and -not $stale.Info.Ok -and $stale.Why -like 'Source changed*') 'A change during the probe invalidates the plan'
 } finally { Stop-PlaybackProcess $probe }
 
 $slow = Start-PlaybackProcess (Get-Process -Id $PID).Path @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30')
@@ -96,18 +102,67 @@ Assert-That (-not $wplan.Ok -and $wplan.Why -match 'Encode Video') 'A picture co
 $hash = (Get-FileHash -LiteralPath $mkv).Hash
 $r = Invoke-Remux @('-InputFile', $mkv, '-Playback')
 Assert-That ($r.Code -eq 0 -and $r.Text -match 'Plan only' -and -not (Test-Path -LiteralPath $plan.Target)) 'Without -Yes the playback plan writes nothing'
+$r = Invoke-Remux @('-InputFile', $mkv, '-Playback', '-Yes', '-PlanOnly')
+Assert-That ($r.Code -eq 0 -and $r.Text -match 'Plan only' -and -not (Test-Path -LiteralPath $plan.Target)) 'PlanOnly always wins over Yes'
 $r = Invoke-Remux @('-InputFile', $mkv, '-Playback', '-Yes')
 Assert-That ($r.Code -eq 0 -and (Test-Path -LiteralPath $plan.Target)) 'Playback remux writes the MP4'
 $streams = (& $fp -v error -show_entries stream=codec_name -of csv=p=0 $plan.Target) -join ','
 Assert-That ($streams -eq 'h264,aac,aac,mov_text') "Output tracks: picture, both sounds (one converted), MP4 text ($streams)"
 Assert-That ((Get-FileHash -LiteralPath $mkv).Hash -eq $hash) 'Source unchanged'
-$r = Invoke-Remux @('-InputFile', $mkv, '-Playback', '-Yes', '-DropAudio')
+$r = Invoke-Remux @('-InputFile', $mkv, '-Playback', '-Yes', '-DropAudio', '-SerialProbe')
 $second = Join-Path $OutputDirectory 'multi track [1] & ''x''.remux-2.mp4'
 $streams = (& $fp -v error -show_entries stream=codec_name -of csv=p=0 -- $second) -join ','
 Assert-That ($r.Code -eq 0 -and $streams -eq 'h264,aac,mov_text') "Existing output kept; -DropAudio drops the PCM track ($streams)"
 Assert-That (-not @(Get-ChildItem -LiteralPath $OutputDirectory -Filter '*remux-tmp*').Count) 'No temporary file left'
 $r = Invoke-Remux @('-InputFile', $wmv, '-Playback', '-Yes')
 Assert-That ($r.Code -eq 1 -and $r.Text -match 'Not remuxed') 'Refused playback remux exits 1 and writes nothing'
+
+# Even plausible JSON must not authorize publication when the output probe failed.
+$probeJson = (& $fp -v error -show_entries stream=codec_type,codec_name:format=duration -of json $plan.Target) -join ''
+Assert-That ($LASTEXITCODE -eq 0) 'Read the checked output for fault injection'
+foreach ($case in 'exit','error','type','codec','duration','ok') {
+    $metadata = @{ ExitCode = 0; Stdout = $probeJson; Stderr = '' }
+    switch ($case) {
+        'exit' { $metadata.ExitCode = 17 }
+        'error' { $metadata.Stderr = 'injected probe error' }
+        'type' { $metadata.Stdout = $probeJson.Replace('"audio"', '"video"') }
+        'codec' { $metadata.Stdout = $probeJson.Replace('"aac"', '"ac3"') }
+        'duration' { $metadata.Stdout = $probeJson -replace '"duration":\s*"[^"]+"', '"duration": "90.0"' }
+    }
+    $validation = @{ Plan = $plan; ConvertAudio = $true }
+    $accepted = $true
+    try { Confirm-PlaybackOutput $validation $metadata } catch { $accepted = $false }
+    Assert-That ($accepted -eq ($case -eq 'ok')) "Output checks handle $case"
+}
+
+# End the run during verification, with both handles still owned by the dispatcher.
+$checking = Start-PlaybackRemux $plan $true $ff $fp
+try {
+    Assert-That ($checking.Proc.Process.WaitForExit(15000) -and $checking.Proc.Err.Wait(5000)) 'Copy completed before the verification test'
+    Assert-That ((Update-PlaybackRemux $checking) -and $checking.Stage -eq 'check' -and
+        $checking.Proc -and $checking.Probe) 'Metadata probe and full read submitted together'
+} finally { Stop-PlaybackRemux $checking }
+Assert-That ($checking.Cancelled -and -not [IO.File]::Exists($checking.Temp) -and
+    -not [IO.File]::Exists($checking.Target)) 'Cancel during verification never publishes and removes the private MP4'
+
+# A stale preview must never launch a copy with a different source.
+$changed = Get-PlaybackPlan $fp $mkv
+$changed.Info.SizeBytes++
+$rejected = $false
+try { $unexpected = Start-PlaybackRemux $changed $true $ff $fp; Stop-PlaybackRemux $unexpected }
+catch { $rejected = $_.Exception.Message -like 'Source changed*' }
+Assert-That $rejected 'Remux refuses a changed source before copying'
+
+# Simulate a change between copy and publication on a separate fixture.
+$latePath = Join-Path $OutputDirectory 'late-change.mkv'
+[IO.File]::Copy($mkv, $latePath)
+$latePlan = Get-PlaybackPlan $fp $latePath
+$late = Invoke-PlaybackRemux $latePlan $true $ff $fp -OnProgress {
+    param($phase)
+    if ($phase -eq 'check') { [IO.File]::SetLastWriteTimeUtc($latePath, $latePlan.Info.Modified.ToUniversalTime().AddMinutes(1)) }
+}
+Assert-That ($late.Problem -like 'Source changed*' -and -not [IO.File]::Exists($late.Target) -and
+    -not [IO.File]::Exists($late.Temp)) 'A source change during verification prevents publication'
 
 # Cancel: the job stops and its temporary file goes.
 $big = Join-Path $OutputDirectory 'long.mkv'

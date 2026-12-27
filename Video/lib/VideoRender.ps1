@@ -126,7 +126,10 @@ function Invoke-VideoRender {
                 }
                 $ffArgs += @('-af', $filter)
             }
-            if ($avs) { $ffArgs += @('-fps_mode:v', 'passthrough') }
+            # Keep fine-grained source timestamps. A 1/fps clock can round away VFR
+            # intervals and the initial A/V offset. QTGMC supplies its own cadence.
+            $ffArgs += @('-fps_mode:v', 'passthrough')
+            if (-not $avs) { $ffArgs += @('-enc_time_base:v', 'demux') }
             $ffArgs += $stage
             $ffmpegExitCode = Invoke-FFmpegWithProgress -FFmpegArgs $ffArgs -TotalSec $Plan.Duration -Label $label
             if ($ffmpegExitCode -eq 0) { break }

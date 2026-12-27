@@ -98,6 +98,38 @@ Assert-AudioTest ((Get-AudioSsdLimit 1) -eq 1 -and (Get-AudioSsdLimit 7) -eq 3 -
         (Get-AudioBatchLimit $files[0..1] 8) -eq 2) 'Manual limits preserve serial fallback, override Auto and respect file count'
     Assert-AudioTest ((New-AudioWorkQueue $files).Ready.Count -eq 10) 'Explicit job limit clears disk restrictions'
 }
+& {
+    $items = @(
+        @{ Path = 'short'; Info = @{ Duration = '2.7' } }
+        @{ Path = 'disk1'; Info = @{ Duration = '3' }; SerialDisk = 'hdd' }
+        @{ Path = 'missing'; Info = @{ Duration = $null } }
+        @{ Path = 'long1'; Info = @{ Duration = '12.8' } }
+        @{ Path = 'disk2'; Info = @{ Duration = '120' }; SerialDisk = 'hdd' }
+        @{ Path = 'long2'; Info = @{ Duration = '12.8000' } }
+        @{ Path = 'unknown'; Info = @{ Duration = 'N/A' } }
+    )
+    $workQueue = New-AudioWorkQueue $items -LongFirst
+    $sequence = @(foreach ($entry in $workQueue.Ready) { $entry.Path })
+    Assert-AudioTest (($sequence -join ',') -ceq 'disk1,long1,long2,short,missing,unknown' -and
+        $workQueue.Waiting.hdd.Peek().Path -eq 'disk2') 'Parallel dispatch uses numeric duration, preserves ties, and keeps each slow disk in order'
+    Assert-AudioTest (($items.Path -join ',') -ceq 'short,disk1,missing,long1,disk2,long2,unknown') 'Scheduling leaves retry order intact'
+
+    # Record dispatches without creating native processes or files.
+    $started = [Collections.Generic.List[string]]::new()
+    function Start-AudioChild($Item) { $started.Add($Item.Path); throw 'Test dispatch only' }
+    $parallel = $items[0,2,3,5]
+    $fifo = 'short,missing,long1,long2'
+    $cases = @('Probe', 'aac', 2, $fifo),
+             @('Encode', 'aac', 1, $fifo),
+             @('Encode', 'extract', 2, $fifo),
+             @('Encode', 'aac', 4, $fifo),
+             @('Encode', 'aac', 2, 'long1,long2,short,missing')
+    foreach ($case in $cases) {
+        $started.Clear()
+        Invoke-AudioBatchPhase $parallel $case[0] @{} $case[1] $case[2]
+        Assert-AudioTest (($started -join ',') -ceq $case[3]) "Dispatch order for $($case[0]) $($case[1]) at limit $($case[2])"
+    }
+}
 
 $wav = Join-Path $folder "John's input.wav"
 $wav2 = Join-Path $folder 'Second.wav'

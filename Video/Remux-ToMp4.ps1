@@ -29,7 +29,7 @@
     Automation: use the playback remux (FFmpeg). Sound MP4 cannot carry is converted to AAC unless -DropAudio.
 
 .PARAMETER SerialProbe
-    Finish the initial file probe before opening the interactive menu (diagnostic fallback).
+    Finish the initial probe before opening the menu and run the two playback checks in sequence.
 
 .PARAMETER PreviewScreen
     Test hook: render one screen to stdout and exit. -PreviewEngine sets Avidemux's answer for it.
@@ -104,8 +104,8 @@ function Invoke-PlainPlayback([string]$Source) {
     foreach ($st in $plan.Streams) { Write-Line $st.Action ("#{0} {1} {2} {3}{4}" -f $st.Index, $st.Type, $st.Label, $st.Detail, $(if ($st.Why) { " - $($st.Why)" } else { '' })) $(if ($st.Action -in 'copy', 'text') { 'Green' } elseif ($st.Action -eq 'aac') { 'Cyan' } else { 'Yellow' }) }
     if (-not $plan.Ok) { Write-Host "Not remuxed: $($plan.Why)" -ForegroundColor Yellow; $script:ExitCode = 1; return }
     Write-Line 'Output' $plan.Target White
-    if (-not $Yes) { Write-Host 'Plan only (add -Yes to run).'; return }
-    $job = Invoke-PlaybackRemux $plan (-not $DropAudio) $Ffmpeg $Ffprobe
+    if ($PlanOnly -or -not $Yes) { Write-Host 'Plan only. No output written.'; return }
+    $job = Invoke-PlaybackRemux $plan (-not $DropAudio) $Ffmpeg $Ffprobe -SerialProbe:$SerialProbe
     if ($job.Problem) { Write-Host "FAILED: $($job.Problem)" -ForegroundColor Red; $script:ExitCode = 1; return }
     Write-Host "DONE: $($job.Target)" -ForegroundColor Green
     Write-Line 'Check' ($job.Checks -join '; ') Green
@@ -281,7 +281,7 @@ function Start-Run([string]$Mode) {
                 try { Request-RemuxEngineCancel $S.EngineJob } catch { Write-Verbose $_.Exception.Message }
             }
             Close-IdleRemuxRuntime
-            $S.RunJob = Start-PlaybackRemux $S.Plan $S.ConvertAudio $Ffmpeg $Ffprobe
+            $S.RunJob = Start-PlaybackRemux $S.Plan $S.ConvertAudio $Ffmpeg $Ffprobe -SerialProbe:$SerialProbe
         }
     } catch { Set-Result 'error' $_.Exception.Message }
 }
@@ -300,8 +300,8 @@ function Update-Run {
         $running = Update-PlaybackRemux $job
         $S.RunPhase = $job.Stage; $S.RunPercent = $job.Percent
         if ($running) { return $true }
-        if ($job.Cancelled) { Set-Result 'cancelled' 'Stopped. The partial MP4 was removed.' @('Source unchanged.'); return $true }
-        if ($job.Problem) { Set-Result 'failed' $job.Problem @('The partial MP4 was removed; the source is unchanged.'); return $true }
+        if ($job.Cancelled) { Set-Result 'cancelled' 'Stopped. No output published.'; return $true }
+        if ($job.Problem) { Set-Result 'failed' $job.Problem @('No output published.'); return $true }
         $rows = @("Output   $($job.Target)", "Size     $(Format-Size (Get-Item -LiteralPath $job.Target).Length)", "Check    $($job.Checks -join ' · ')",
             'Method   FFmpeg copy for playback (not checked packet by packet)', 'Source   unchanged')
         Set-Result 'published' $job.Target $rows
@@ -592,6 +592,8 @@ try {
         if (-not $S.Plan.Info.Ok) { $script:ExitCode = 3 }
     } else {
         # Overlap the one native probe with UI startup. Only a completed plan enables actions.
+        $S.SourceFile = [IO.FileInfo]::new($S.Source)
+        $S.SourceFile.Refresh()
         $S.Probe = Start-PlaybackProcess $Ffprobe (Get-MediaInfoProbeArguments $S.Source)
     }
     . Initialize-RemuxScreen
@@ -609,7 +611,7 @@ try {
                 if ($result) {
                     Stop-PlaybackProcess $S.Probe
                     $S.Probe = $null
-                    $S.Plan = Get-PlaybackPlan $Ffprobe $S.Source -Probe $result
+                    $S.Plan = Get-PlaybackPlan $Ffprobe $S.SourceFile -Probe $result
                     if (-not $S.Plan.Info.Ok) { $script:ExitCode = 3 }
                     $changed = $true
                 }

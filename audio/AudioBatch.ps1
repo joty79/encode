@@ -31,7 +31,15 @@ function Get-AudioBatchLimit($Files, [int]$Jobs) {
 
 # Keep only the head of each HDD/unknown queue eligible until its probe or
 # encode + verify finishes. The caller's file list stays in retry order.
-function New-AudioWorkQueue($Files) {
+function New-AudioWorkQueue($Files, [switch]$LongFirst) {
+    # Start long conversions early so the last wave doesn't leave most cores
+    # idle. Keep serial disks in their original order and never reorder retries.
+    if ($LongFirst -and $Files.Where({ $_.Info.Duration -ne $Files[0].Info.Duration }, 'First').Count) {
+        $Files = @($Files | Sort-Object -Stable -Descending {
+            if (-not $_['SerialDisk'] -and $_.Info.Duration -match '^\d+(\.\d+)?$') { [double]$_.Info.Duration }
+            else { 0.0 }
+        })
+    }
     $ready = [Collections.Generic.LinkedList[object]]::new()
     $waiting = @{}
     foreach ($item in $Files) {
@@ -229,7 +237,8 @@ function Complete-AudioChild($Child, [string]$Format) {
 
 function Invoke-AudioBatchPhase($Files, [string]$Step, $Tools, [string]$Format, [int]$Limit) {
     $active = [Collections.Generic.List[object]]::new()
-    $queue = New-AudioWorkQueue $Files
+    $longFirst = $Step -eq 'Encode' -and $Format -ne 'extract' -and $Limit -gt 1 -and $Files.Count -gt $Limit
+    $queue = New-AudioWorkQueue $Files -LongFirst:$longFirst
     $cursor = 0
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $nextUpdate = 1

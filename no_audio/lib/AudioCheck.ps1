@@ -174,8 +174,12 @@ function Invoke-AudioCheckProbe([AllowNull()][string]$Ffprobe, [string]$Path, [i
         if ($CanMove) { $guard = [IO.File]::OpenHandle($Path, 'Open', 'Read', 'Read') }
         $first = Invoke-AudioCheckProbeOnce $Ffprobe $Path $TimeoutSeconds -Track $Track -Token $Token
         if ($first.Status -ne 'NoAudio') { return $first }
+        # A quick read can finish just as Q cancels the scan. Never publish that result
+        # as silent, and avoid starting a second process (or compiling the move helper).
+        if ($null -ne $Token -and $Token.IsCancellationRequested) { return ConvertTo-AudioCheckResult -1 '' 'Check cancelled.' }
         $deep = Invoke-AudioCheckProbeOnce $Ffprobe $Path $TimeoutSeconds -Deep -Track $Track -Token $Token
         if ($CanMove -and $deep.Status -eq 'NoAudio') {
+            if ($null -ne $Token -and $Token.IsCancellationRequested) { return ConvertTo-AudioCheckResult -1 '' 'Check cancelled.' }
             # The worker pool shares Track. Only one worker compiles the helper.
             if (-not ('Encode.AudioCheckIdentity' -as [type])) {
                 if ($null -ne $Track) { [Threading.Monitor]::Enter($Track) }

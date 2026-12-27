@@ -125,6 +125,10 @@ $listData = New-AudioCheckEntries $files
 $entries = $listData.Entries
 $byKey = $listData.Lookup
 
+function New-CheckStats([int]$Count) {
+    @{ All = $Count; Pending = $Count; Audio = 0; NoAudio = 0; Error = 0; ToMove = 0 }
+}
+
 $Tabs = @(
     @{ Id = 'All'; Label = 'All'; Accent = 'Violet' }
     @{ Id = 'Audio'; Label = 'With audio'; Accent = 'Green' }
@@ -133,6 +137,7 @@ $Tabs = @(
 )
 $S = @{
     Discovery = $null
+    Stats = (New-CheckStats $entries.Count); Visible = $null
     Screen = 'list'; Tab = 'All'; Current = $null; Confirm = $false
     Sel = (New-TuiSelection); ListScroll = (New-TuiScroll); FileScroll = (New-TuiScroll)
     Toast = $null; ToastUntil = [datetime]::MinValue
@@ -147,8 +152,18 @@ $ProbeFrameMilliseconds = 300
 function Show-Toast([string]$Text) { $S.Toast = $Text; $S.ToastUntil = [datetime]::Now.AddSeconds(4) }
 function Get-Entry([string]$Key) { if ($Key -and $byKey.ContainsKey($Key)) { $byKey[$Key] } else { $null } }
 function Set-EntryResult($Entry, $Result) {
+    # Only the UI thread changes groups. Count each transition once, including retries.
+    $from = $Entry.Group
+    $to = if ($null -eq $Result) { 'Pending' } else { $Result.Status }
+    if ($from -ne $to) {
+        $S.Stats[$from]--
+        $S.Stats[$to]++
+        if ($from -eq 'NoAudio' -and -not $Entry.Moved) { $S.Stats.ToMove-- }
+        if ($to -eq 'NoAudio' -and -not $Entry.Moved) { $S.Stats.ToMove++ }
+        if ($S.Tab -eq $from -or $S.Tab -eq $to) { $S.Visible = $null }
+        $Entry.Group = $to
+    }
     $Entry.Result = $Result
-    $Entry.Group = if ($null -eq $Result) { 'Pending' } else { $Result.Status }
     $Entry.Item.Cells = $null
 }
 function Get-InTab([string]$Tab) {
@@ -156,12 +171,6 @@ function Get-InTab([string]$Tab) {
     foreach ($e in $entries) { if ($Tab -eq 'All' -or $e.Group -eq $Tab) { $list.Add($e) } }
     , $list.ToArray()
 }
-function Get-Stats {
-    $s = @{ All = $entries.Count; Audio = 0; NoAudio = 0; Error = 0; Pending = 0; ToMove = 0 }
-    foreach ($e in $entries) { $s[$e.Group]++; if ($e.Group -eq 'NoAudio' -and -not $e.Moved) { $s.ToMove++ } }
-    $s
-}
-function Get-Pending { (Get-Stats).Pending }
 function Get-ToMove {
     $list = [Collections.Generic.List[object]]::new()
     foreach ($e in $entries) { if ($e.Group -eq 'NoAudio' -and -not $e.Moved) { $list.Add($e) } }
@@ -189,6 +198,8 @@ function Update-Discovery {
     $script:Ffprobe = $data.Ffprobe
     $script:entries = $data.Entries
     $script:byKey = $data.Lookup
+    $S.Stats = New-CheckStats $entries.Count
+    $S.Visible = $null
     $script:parallel = $data.Policy
     $script:MaxJobs = $parallel.Count
     $script:Scanner = Start-AudioCheckScanner $Ffprobe $MaxJobs $ProbeTimeoutSeconds
@@ -273,6 +284,7 @@ function Get-TabLine([int]$Width, $Stats) {
 
 function Set-Tab([string]$Id) {
     if ($S.Tab -eq $Id) { return }
+    $S.Visible = $null
     $S.Tab = $Id; $S.Sel.Index = 0; $S.Sel.Current = $null; $S.ListScroll.Offset = 0
 }
 
@@ -298,10 +310,15 @@ function Get-RowCells($Entry) {
         (TuiPaint Muted $(if ($dur) { $dur } else { $Dash })), (TuiPaint Muted (Format-AudioCheckSize $Entry.File.Length)))
 }
 
-function Get-ListItems {
-    $list = [Collections.Generic.List[object]]::new()
-    foreach ($e in $entries) { if ($S.Tab -eq 'All' -or $e.Group -eq $S.Tab) { $list.Add($e.Item) } }
-    , $list.ToArray()
+function Get-VisibleItems {
+    # Keys and search text are fixed. Reuse live row references for cursor moves, resizes
+    # and result updates unless the current group or filter changed membership.
+    if ($null -eq $S.Visible -or -not [string]::Equals($S.Sel.Filter, $S.Sel.LastFilter, [StringComparison]::Ordinal)) {
+        $list = [Collections.Generic.List[object]]::new()
+        foreach ($e in $entries) { if ($S.Tab -eq 'All' -or $e.Group -eq $S.Tab) { $list.Add($e.Item) } }
+        $S.Visible = Sync-TuiSelection $S.Sel $list
+    }
+    , $S.Visible
 }
 
 function Add-Wrapped($Rows, [string]$Text, [string]$Tone, [int]$Inner, [string]$Indent = '') {
@@ -339,7 +356,7 @@ function Get-DetailRows($Entry, [int]$Inner) {
 }
 
 function Get-ConfirmLines([int]$Width) {
-    $n = (Get-ToMove).Count
+    $n = $S.Stats.ToMove
     , @((TuiBanner Amber "  $($G.Alert)  Move $n file$(if ($n -ne 1) { 's' }) with no audio into $($script:AudioCheckFolderName)\ ?  Enter moves, Esc cancels." $Width), '')
 }
 
@@ -347,8 +364,7 @@ function Get-ListBody([int]$Width, [int]$Height) {
     $out = [Collections.Generic.List[string]]::new()
     if ($S.Confirm) { foreach ($l in (Get-ConfirmLines $Width)) { $out.Add($l) }; $Height -= 2 }
     $top = $out.Count
-    # Sync once (ClaudeTui 1.3.0: TuiList -Synced skips its own pass).
-    $visible = Sync-TuiSelection $S.Sel (Get-ListItems)
+    $visible = Get-VisibleItems
     $tab = $Tabs | Where-Object { $_.Id -eq $S.Tab }
     $empty = switch ($S.Tab) { 'Audio' { 'No file with audio' } 'NoAudio' { 'No file without audio' } 'Error' { 'No errors' } default { 'No video files in this folder' } }
     $listLines = Get-TuiListHeight $S.Sel
@@ -425,7 +441,7 @@ function Get-Screen([int]$Width, [int]$Height) {
     $leaf = if ($Folder) { Split-Path $Folder -Leaf } else { '' }
     $name = Safe $(if ($leaf) { $leaf } elseif ($Folder) { $Folder } else { $TargetDirectory })
     $identity = "$(TuiBold Text $name)$(TuiPaint Dim "  $($G.Sep)  $($entries.Count) video file$(if ($entries.Count -ne 1) { 's' })")"
-    $stats = Get-Stats
+    $stats = $S.Stats
     $pending = $stats.Pending
     if ($pending) { $identity += TuiPaint Violet "  $($G.Sep)  $(TuiSpinner) checked $($entries.Count - $pending) of $($entries.Count)$(TuiPaint Dim "  $($G.Sep)  $MaxJobs at a time ($($parallel.Drive))")" }
     elseif ($entries.Count) { $identity += TuiPaint Green "  $($G.Sep)  $($G.Ok) all checked" }
@@ -452,7 +468,7 @@ function Invoke-MoveNoAudio {
     foreach ($e in (Get-ToMove)) {
         $m = Move-AudioCheckFile $e.Key $e.Result
         $e.Item.Cells = $null
-        if ($m.Ok) { $e.Moved = $m.Destination; $e.MoveError = $null; $moved++ }
+        if ($m.Ok) { $e.Moved = $m.Destination; $e.MoveError = $null; $S.Stats.ToMove--; $moved++ }
         else {
             # Never offer a failed move again against the previous silent result.
             # R checks the current file and captures a fresh identity if still silent.
@@ -501,13 +517,13 @@ function Invoke-ListKey([ConsoleKeyInfo]$Key) {
         { $_ -in 'F', 'Oem2', 'Divide' } { $S.Sel.Editing = $true }
         'C' { Copy-Names }
         'M' {
-            $pending = Get-Pending
+            $pending = $S.Stats.Pending
             if ($pending) { Show-Toast "Still checking $pending file$(if ($pending -ne 1) { 's' })." }
-            elseif (-not (Get-ToMove).Count) { Show-Toast 'No file without audio is left to move.' }
+            elseif (-not $S.Stats.ToMove) { Show-Toast 'No file without audio is left to move.' }
             else { $S.Confirm = $true }
         }
         'R' {
-            if (Get-Pending) { Show-Toast 'Wait until the check finishes.' }
+            if ($S.Stats.Pending) { Show-Toast 'Wait until the check finishes.' }
             else {
                 $again = Get-InTab 'Error'
                 foreach ($e in $again) { Request-Check $e }
@@ -566,7 +582,7 @@ if ($PreviewScreen) {
     if ($PreviewScreen -ne 'loading') { foreach ($e in $entries) { Set-EntryResult $e (Invoke-AudioCheckProbe $Ffprobe $e.Key $ProbeTimeoutSeconds) } }
     if ($entries.Count) {
         $S.Sel.Index = [Math]::Min($PreviewIndex, $entries.Count - 1)
-        [void](Sync-TuiSelection $S.Sel (Get-ListItems))
+        [void](Get-VisibleItems)
         $S.Current = $S.Sel.Current
     }
     if ($PreviewScreen -eq 'file' -and $entries.Count) { $S.Screen = 'file' }

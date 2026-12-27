@@ -6,12 +6,13 @@ $script:MediaScanLibrary = $PSCommandPath
 # Labels can be expensive on large trees. Prepare them alongside the sorted list.
 function New-MediaInfoEntries([IO.FileInfo[]]$Files, [string]$RootFolder, [hashtable]$Progress = $null) {
     $entries = [object[]]::new($Files.Length)
+    $prefix = if ($RootFolder) { $RootFolder + '\' }
     for ($i = 0; $i -lt $Files.Length; $i++) {
         if ($Progress -and $Progress.Cancelled) { return }
         $file = $Files[$i]
-        $label = if ($RootFolder -and $file.FullName.StartsWith($RootFolder + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            $file.FullName.Substring($RootFolder.Length + 1)
-        } else { $file.Name }
+        if ($prefix -and $file.FullName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $label = $file.FullName.Substring($prefix.Length)
+        } else { $label = $file.Name }
         $entries[$i] = @{ Key = [string]$i; File = $file; Search = $label; Info = $null; Cells = $null }
     }
     , $entries

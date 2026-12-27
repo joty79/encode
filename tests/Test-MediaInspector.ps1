@@ -216,6 +216,34 @@ try {
 Assert-That ($workerProcess.WaitForExit(2000) -and $scan.Active.Count -eq 0) 'Cancelling terminates the owned process and releases it'
 $workerProcess.Dispose()
 
+# Feed completions one at a time to the actual UI callback. The animation tick
+# covers other rows, so a busy scan must not request a full frame per file.
+& {
+    $ast = [scriptblock]::Create([IO.File]::ReadAllText($inspector)).Ast
+    foreach ($node in $ast.EndBlock.Statements) {
+        if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -in 'Complete-Entry', 'Update-Probes', 'Stop-Probes') {
+            . ([scriptblock]::Create($node.Extent.Text))
+        }
+    }
+    function Stop-MediaInfoScan($Scan) { }
+    $results = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+    $S = @{
+        Discovery = $null; Reading = 3; Failed = 0; Rendered = $false
+        Entries = New-MediaInfoEntries @([IO.FileInfo]::new($cfr), [IO.FileInfo]::new($multi), [IO.FileInfo]::new($audioOnly)) ''
+        Sel = @{ Current = '0' }; Screen = 'list'
+        Scanner = @{ Results = $results; Remaining = 3; Queue = @{ Focus = 2 }; Workers = @(@{ Handle = @{ IsCompleted = $false } }) }
+    }
+    $results.Enqueue(@{ Index = 2; Info = @{ Ok = $true } })
+    Assert-That (-not (Update-Probes) -and $S.Reading -eq 3) 'First frame can render before completed results are processed'
+    $S.Rendered = $true
+    Assert-That (-not (Update-Probes) -and $S.Reading -eq 2 -and $S.Scanner.Queue.Focus -eq 0) 'Unselected results update the model without requesting a frame per file'
+    $results.Enqueue(@{ Index = 0; Info = @{ Ok = $true } })
+    Assert-That ((Update-Probes) -and $S.Entries[0].Info.Ok) 'Selected results request an immediate frame'
+    $results.Enqueue(@{ Index = 1; Info = @{ Ok = $false } })
+    Assert-That ((Update-Probes) -and $S.Failed -eq 1 -and $S.Reading -eq 0 -and $null -eq $S.Scanner) 'Last result always updates the screen and releases the scanner'
+}
+
 # ---- model edge cases (strict mode, culture) -------------------------------------------------------------
 $fi = Get-Item -LiteralPath $cfr
 $mixed = @'

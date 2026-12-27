@@ -110,6 +110,24 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
     $m = Move-AudioCheckFile $src (Invoke-AudioCheckProbe $fake $src)
     Check ($m.Ok -and [IO.File]::ReadAllText($dst) -eq 'edited') 'fresh check permits moving unchanged Unicode source'
 
+    # Deterministically cancel just as a probe finishes, before the next stage can start.
+    & {
+        function Invoke-AudioCheckProbeOnce($Ffprobe, $Path, $TimeoutSeconds, [switch]$Deep, $Track, $Token) {
+            $calls.Add([bool]$Deep)
+            if ($cancelQuick -or $Deep) { $stop.Cancel() }
+            @{ Status = 'NoAudio' }
+        }
+        foreach ($cancelQuick in $true, $false) {
+            $stop = [Threading.CancellationTokenSource]::new()
+            $calls = [Collections.Generic.List[bool]]::new()
+            try {
+                $result = Invoke-AudioCheckProbe $fake $dst -Token $stop.Token
+                $expected = if ($cancelQuick) { 'False' } else { 'False,True' }
+                Check (($calls -join ',') -eq $expected -and $result.Status -eq 'Error' -and -not $result.ContainsKey('Identity')) "cancellation after probes $expected never advances or authorizes a move"
+            } finally { $stop.Dispose() }
+        }
+    }
+
     # Idle workers must wake for a retry, and stop quickly both idle and in a child process.
     $scanner = Start-AudioCheckScanner $fake 4
     try {
@@ -231,6 +249,22 @@ type "%~dp0%FFPROBE_TEST_MODE%.json"
     Check ($f.Count -eq 30) 'preview has exactly the window height'
     Check ($t -match '1 All 1' -and $t -match '3 No audio 1' -and $t -match '4 Errors 0') 'tabs show the group counts'
     Check ($t -match 'Move 1 to no_audio') 'move chip names the count'
+    & {
+        $dir = $checkDir
+        $t = Plain (Preview 'f,z,Enter,D2,D3')
+        Check ($t -match '1 of 3' -and $t -match '1/1' -and $t -match 'z.mp4' -and $t -notmatch 'B.MKV') 'filter survives a switch through an empty group'
+        $t = Plain (Preview 'End,f,b,Enter,Escape,DownArrow,Enter')
+        Check ($t -match 'z\.mp4' -and $t -notmatch 'B\.MKV') 'clearing a filter restores the selected key, then Down and Enter open the next file'
+
+        # A failed move changes membership in the open group. Successful rows stay visible
+        # as moved, but must no longer contribute to the move count.
+        [void][IO.Directory]::CreateDirectory((Join-Path $dir 'no_audio'))
+        $existing = Join-Path $dir 'no_audio\B.MKV'
+        [IO.File]::WriteAllText($existing, 'keep')
+        $t = Plain (Preview 'D3,DownArrow,m,Enter')
+        Check ($t -match '3 No audio 2' -and $t -match '4 Errors 1' -and $t -match '2/2' -and
+            $t -notmatch 'B\.MKV|Move \d+ to no_audio' -and [IO.File]::ReadAllText($existing) -eq 'keep') 'mixed move updates the active group, cursor and counts without overwriting'
+    }
     $t = Plain (Preview 'D3,m')
     Check ($t -match 'Move 1 file with no audio' -and $t -match 'Enter\] Move') 'M asks before moving'
     $t = Plain (Preview 'D3,m,Escape')

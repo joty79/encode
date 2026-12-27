@@ -87,12 +87,29 @@ function Get-VideoBatch {
     $entries = [Collections.Generic.List[string]]::new()
     foreach ($path in $Paths) {
         try {
-            $item = Get-Item -LiteralPath $path -ErrorAction Stop
-            if ($item.PSIsContainer) {
-                $groups = Get-ChildItem -LiteralPath $item.FullName -File -ErrorAction Stop |
-                    Group-Object -Property Extension -AsHashTable -AsString
+            $full = if ($PSVersionTable.PSVersion.Major -ge 7 -and [IO.Path]::IsPathFullyQualified($path)) { $path }
+                    else { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path) }
+            $item = [IO.FileInfo]::new($full)
+            if ($item.Attributes -eq -1 -or $item.Attributes -band [IO.FileAttributes]::Hidden) {
+                throw "Missing or inaccessible input: $path"
+            }
+            if ($item.Attributes -band [IO.FileAttributes]::Directory) {
+                # Read file metadata once. Keep the existing extension priority and
+                # name order because the first readable file drives the preview.
+                $groups = @{}
+                foreach ($ext in $extensions) { $groups[$ext] = [Collections.Generic.List[IO.FileInfo]]::new() }
+                foreach ($file in [IO.DirectoryInfo]::new($full).EnumerateFiles()) {
+                    if ($file.Attributes -band [IO.FileAttributes]::Hidden) { continue }
+                    $group = $groups[$file.Extension]
+                    if ($null -ne $group) { $group.Add($file) }
+                }
                 $found = @(foreach ($ext in $extensions) {
-                    if ($groups -and $groups.ContainsKey($ext)) { $groups[$ext] }
+                    $group = $groups[$ext]
+                    if ($group.Count -gt 1) {
+                        $sorted = $group.ToArray()
+                        [Array]::Sort([string[]]$sorted.Name, $sorted, [StringComparer]::CurrentCultureIgnoreCase)
+                        $sorted
+                    } elseif ($group.Count) { $group[0] }
                 })
             } else {
                 $found = @($item)
@@ -106,19 +123,26 @@ function Get-VideoBatch {
             $entries.Add($path)
             continue
         }
+        # A non-recursive scan has one destination. When it doesn't exist,
+        # avoid a failed filesystem lookup for every file. Check again below.
+        $outputDir = [IO.Path]::Combine($found[0].DirectoryName, 'encoded')
+        $newFolder = $found.Count -gt 1 -and [IO.FileInfo]::new($outputDir).Attributes -eq -1
         foreach ($file in $found) {
-            $target = [IO.Path]::Combine($file.DirectoryName, 'encoded', $file.BaseName + '.mp4')
+            $target = [IO.Path]::Combine($outputDir, [IO.Path]::GetFileNameWithoutExtension($file.Name) + '.mp4')
             if ($targets.ContainsKey($target)) {
                 # The same input can be queued explicitly and via its parent folder.
                 if ($targets[$target] -eq $file.FullName) { continue }
                 throw "Output collision at $target for $($targets[$target]) and $($file.FullName)."
             }
-            if (Test-Path -LiteralPath $target -ErrorAction Stop) {
+            if (-not $newFolder -and [IO.FileInfo]::new($target).Attributes -ne -1) {
                 throw "Output already exists. Move it or rename the input before encoding. $target"
             }
             $targets[$target] = $file.FullName
             $files.Add($file)
             $entries.Add($file.FullName)
+        }
+        if ($newFolder -and [IO.FileInfo]::new($outputDir).Attributes -ne -1) {
+            throw 'The output folder appeared during preflight. Run the check again.'
         }
     }
     [pscustomobject]@{ Files = $files.ToArray(); Entries = $entries.ToArray() }

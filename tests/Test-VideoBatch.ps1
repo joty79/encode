@@ -26,6 +26,26 @@ try {
         & ffmpeg -v error -n -f lavfi -i "color=c=blue:s=320x240:r=$rate" -t 3 -c:v libx264 -pix_fmt yuv420p $dst
         Assert-Video ($LASTEXITCODE -eq 0) 'Fixture generation failed'
     }
+    # A folder preflight must retain the user's ordering, literal names, failure
+    # entries and overlap handling, even when bypassing provider cmdlets.
+    . (Join-Path $dir.FullName 'lib\VideoBatch.ps1')
+    $orderDir = [IO.Directory]::CreateDirectory((Join-Path $dir.FullName 'order [2]')).FullName
+    foreach ($leaf in 'b.MP4','a.mp4','C.mkv','d.avi','hidden.mp4','readme.txt') {
+        [IO.File]::WriteAllText((Join-Path $orderDir $leaf), 'test')
+    }
+    [IO.File]::SetAttributes((Join-Path $orderDir 'hidden.mp4'), [IO.FileAttributes]::Hidden)
+    Push-Location -LiteralPath $dir.FullName
+    try {
+        $scan = Get-VideoBatch -Paths @('order [2]\C.mkv','order [2]','order [2]\a.mp4','missing.mp4')
+        Assert-Video (($scan.Files.Name -join ',') -ceq 'C.mkv,a.mp4,b.MP4,d.avi' -and
+            $scan.Entries.Count -eq 5 -and $scan.Entries[-1] -eq 'missing.mp4') 'Order, hidden files, duplicate input or retry changed'
+    } finally { Pop-Location }
+    $existing = [IO.Directory]::CreateDirectory((Join-Path $orderDir 'encoded\b.mp4'))
+    $caught = $false
+    try { $null = Get-VideoBatch -Paths @($orderDir) }
+    catch { $caught = $_.Exception.Message -like 'Output already exists*' }
+    Assert-Video ($caught -and $existing.Exists) 'An existing output directory at a planned filename must block the batch'
+
     # Replay only the first prompt in a disposable copy. The key stub never
     # supplies Enter. A counter catches unwanted scans even on a fast machine.
     $menu = Join-Path $dir.FullName 'preview.ps1'
@@ -63,6 +83,45 @@ $script:scans++
             else { Assert-Video ($log -match 'Interlaced: .*\(idet[\w ]*\)') 'Missing manual scan result' }
         }
     }
+    # Reuse the production helpers with private inputs. Check both the serial
+    # fallback and the short-lived read guard before exercising the batch.
+    & {
+        $ast = [Management.Automation.Language.Parser]::ParseFile($encoder, [ref]$null, [ref]$null)
+        foreach ($fn in $ast.EndBlock.Statements) {
+            if ($fn -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $fn.Name -in 'Test-NvdecInput','Get-VideoInfo','Test-QTGMCExtension','Start-VideoReadAhead','Stop-VideoReadAhead','Stop-VideoProbeProcess') {
+                . ([scriptblock]::Create($fn.Extent.Text))
+            }
+        }
+        $testFile = [IO.FileInfo]::new($dst)
+        $SerialProbe = $true
+        Assert-Video ($null -eq (Start-VideoReadAhead $testFile)) 'Serial mode must skip read-ahead'
+        $SerialProbe = $false
+        $probe = Start-VideoReadAhead $testFile
+        if ($PSVersionTable.PSVersion.Major -ge 7 -and [IO.DriveInfo]::new($dir.Root.FullName).DriveType -eq 'Fixed') {
+            Assert-Video ($null -ne $probe) 'Local read-ahead did not start'
+        }
+        if ($probe) {
+            try {
+                $info = Get-VideoInfo $dst -ProbeJob $probe
+                Assert-Video ($info.Succeeded -and $info.FrameRate -eq 50) 'Read-ahead returned unexpected metadata'
+                $probe.Limit.Cancel()
+                Assert-Video (-not $probe.Guard.IsClosed) 'Planning must own the guard until the source has been rechecked'
+            } finally { Stop-VideoReadAhead $probe }
+            Assert-Video $probe.Guard.IsClosed 'The guard must close after planning'
+            $probe = Start-VideoReadAhead $testFile
+            try {
+                $probe.Limit.Cancel()
+                Assert-Video $probe.Guard.IsClosed 'A stalled render must not keep the next file locked'
+                Assert-Video ($null -eq (Get-VideoInfo $dst -ProbeJob $probe)) 'An expired probe must never provide metadata'
+            } finally { Stop-VideoReadAhead $probe }
+            $writer = [IO.File]::Open($dst, 'Open', 'ReadWrite', 'None')
+            try {
+                Assert-Video ($null -eq (Start-VideoReadAhead $testFile)) 'Unavailable read guard must fall back to serial probing'
+            } finally { $writer.Dispose() }
+        }
+    }
+
     # Keep identical media so only the extension can change the automatic decision.
     foreach ($ext in 'mpg','MPEG','vob') {
         $legacy = Join-Path $dir.FullName "sample.$ext"
