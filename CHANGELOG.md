@@ -4,6 +4,8 @@ All notable changes to this repo are recorded here.
 
 ## 2026-12-27
 
+- Encode Video opens the menu using field-order metadata and runs the NVENC check alongside the input probe. Press I for an optional interlace scan. MPG, MPEG and VOB keep automatic detection for QTGMC.
+- Media Inspector overlaps single-file probing with the first screen and shows the results without the folder view's redraw delay.
 - Check Audio verifies file identity across both probes and the final no-overwrite move. Changed or unverifiable files stay in place. Press R to rescan failed moves. Idle scan workers now wait for work.
 - Audio conversions select the probed stream explicitly. Opus accepts 44.1 kHz sources. Audio batches wake on process completion and share per-disk Auto limits across drive letters.
 - Media Inspector schedules mixed disks independently, reuses filtered rows and handles empty search results.

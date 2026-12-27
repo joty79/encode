@@ -26,6 +26,52 @@ try {
         & ffmpeg -v error -n -f lavfi -i "color=c=blue:s=320x240:r=$rate" -t 3 -c:v libx264 -pix_fmt yuv420p $dst
         Assert-Video ($LASTEXITCODE -eq 0) 'Fixture generation failed'
     }
+    # Replay only the first prompt in a disposable copy. The key stub never
+    # supplies Enter. A counter catches unwanted scans even on a fast machine.
+    $menu = Join-Path $dir.FullName 'preview.ps1'
+    $source = [IO.File]::ReadAllText($encoder)
+    $readKey = '$k = [Console]::ReadKey($true)'
+    $at = $source.IndexOf($readKey, $source.IndexOf('        Print-IntroScreen', [StringComparison]::Ordinal), [StringComparison]::Ordinal)
+    Assert-Video ($at -ge 0) 'Menu prompt missing'
+    $keys = @'
+if ($previewAction -and -not $sent) {
+            $sent = $true
+            $k = [ConsoleKeyInfo]::new('i','I',$false,$false,$false)
+        } else {
+            Write-Host "MENU STOP idet=$script:scans"
+            exit 0
+        }
+'@
+    $scan = @'
+$script:scans++
+    if ($previewAction -eq 'failure') { return @{ Succeeded = $false; ExitCode = 17 } }
+    $idetOut = & ffmpeg
+'@
+    $source = $source.Remove($at,$readKey.Length).Insert($at,$keys)
+    $source = $source.Replace('$idetOut = & ffmpeg', $scan).Replace('$previewIndex = 0', '$script:scans = 0; $previewIndex = 0')
+    $source = $source.Insert($source.IndexOf('param (', [StringComparison]::Ordinal) + 'param ('.Length, '[string]$previewAction,')
+    [void][scriptblock]::Create($source)
+    [IO.File]::WriteAllText($menu,$source)
+    foreach ($action in 'open','manual','failure') {
+        [string[]]$options = if ($action -eq 'open') { '-SerialProbe' } else { '-previewAction',$action }
+        $log = & $pwsh -NoProfile -File $menu -TargetPath $dst @options
+        Assert-Video ($LASTEXITCODE -eq 0 -and ($log -match 'Interlaced: No \(metadata\)') -and ($log -match 'Check interlacing')) 'Missing metadata or I key'
+        if ($action -eq 'open') { Assert-Video ($log -match 'MENU STOP idet=0') 'MP4 must not auto-scan' }
+        else {
+            Assert-Video ($log -match 'MENU STOP idet=1') 'I must run one scan'
+            if ($action -eq 'failure') { Assert-Video ($log -match 'Unknown \(idet failed, exit 17\)') 'Scan failure hidden' }
+            else { Assert-Video ($log -match 'Interlaced: .*\(idet[\w ]*\)') 'Missing manual scan result' }
+        }
+    }
+    # Keep identical media so only the extension can change the automatic decision.
+    foreach ($ext in 'mpg','MPEG','vob') {
+        $legacy = Join-Path $dir.FullName "sample.$ext"
+        [IO.File]::Copy($dst,$legacy)
+        $log = & $pwsh -NoProfile -File $menu -TargetPath $legacy
+        Assert-Video ($LASTEXITCODE -eq 0 -and ($log -match 'MENU STOP idet=1') -and -not ($log -match 'information only')) "Missing automatic idet for $ext"
+    }
+    Write-Host 'PASS: metadata, manual and failed idet, automatic MPG/MPEG/VOB scan.'
+
     $log = & $pwsh -NoProfile -File $encoder -TargetPath $mixed -Batch -Jobs 2
     Assert-Video ($LASTEXITCODE -eq 0 -and -not ($log -match 'NVDEC ->')) 'x264 must use CPU decode'
     foreach ($rate in 24, 50) {

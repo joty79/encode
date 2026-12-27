@@ -1,6 +1,7 @@
 param (
     [string]$TargetPath = (Get-Location),
     [switch]$Batch,
+    [switch]$SerialProbe,
     [ValidateSet('CPU', 'NVDEC')][string]$Decode = 'NVDEC',
     [ValidateRange(1,2)][int]$Jobs = 1,
     [ValidateSet('CPU', 'CUDA')][string]$ResizeEngine = 'CPU',
@@ -38,13 +39,14 @@ $batchSettingsFile = Join-Path $PSScriptRoot "queue\batch_settings.json"
 # ===============================
 
 function Test-H264NvencAvailable {
+    param([switch]$AsJob)
     $ffmpegCommand = Get-Command ffmpeg -ErrorAction SilentlyContinue
     if (-not $ffmpegCommand) {
         return $false
     }
 
     $probeArgs = @(
-        "-hide_banner",
+        "-nostdin", "-hide_banner",
         "-loglevel", "error",
         "-f", "lavfi",
         "-i", "color=c=black:s=256x256:r=1:d=0.04",
@@ -55,9 +57,36 @@ function Test-H264NvencAvailable {
         "NUL"
     )
 
+    # The menu can read metadata while the driver initializes. Use the same
+    # one-frame encode as the serial probe, without an extra PowerShell worker.
+    if ($AsJob) {
+        if ($ffmpegCommand.CommandType -ne 'Application' -or $PSVersionTable.PSVersion.Major -lt 7) { return }
+        $start = [Diagnostics.ProcessStartInfo]::new($ffmpegCommand.Source)
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardError = $true
+        foreach ($arg in $probeArgs) { $start.ArgumentList.Add($arg) }
+        $process = $null
+        try {
+            $process = [Diagnostics.Process]::Start($start)
+            return @{ Process = $process; ErrorText = $process.StandardError.ReadToEndAsync() }
+        } catch {
+            if ($process) { Stop-NvencProbe $process }
+            # Fall back to the original synchronous probe if launch failed.
+            return
+        }
+    }
+
     & ffmpeg @probeArgs 2>&1 | Out-Null
     $ffmpegExitCode = $LASTEXITCODE
     return ($ffmpegExitCode -eq 0)
+}
+
+function Stop-NvencProbe($Process) {
+    try {
+        if (-not $Process.HasExited) { $Process.Kill(); [void]$Process.WaitForExit(1000) }
+    } catch { Write-Verbose "NVENC probe cleanup: $($_.Exception.Message)" }
+    finally { $Process.Dispose() }
 }
 
 function Resolve-VideoEncoder {
@@ -125,8 +154,8 @@ function Get-ValidatedIntegerSetting {
 function Get-InterlaceInfo {
     param([string]$InputPath)
 
-    $idetOut = & ffmpeg -hide_banner -loglevel info -i "$InputPath" `
-        -filter:v idet -frames:v 300 -an -f rawvideo -y NUL 2>&1
+    $idetOut = & ffmpeg -nostdin -hide_banner -loglevel info -i "$InputPath" `
+        -map 0:v:0 -filter:v idet -frames:v 300 -an -sn -dn -f null - 2>&1
     $ffmpegExitCode = $LASTEXITCODE
 
     if ($ffmpegExitCode -ne 0) {
@@ -146,7 +175,7 @@ function Get-InterlaceInfo {
     )
 
     if ($matches.Count -eq 0) {
-        return @{ Succeeded = $true; ExitCode = 0; Interlaced = $false; Field = $null }
+        return @{ Succeeded = $true; ExitCode = 0; Interlaced = $null; Field = $null }
     }
 
     # TAKE LAST BLOCK (IMPORTANT)
@@ -164,7 +193,27 @@ function Get-InterlaceInfo {
         }
     }
 
-    return @{ Succeeded = $true; ExitCode = 0; Interlaced = $false; Field = $null }
+    # No field evidence and no progressive votes means idet was inconclusive.
+    $result = if ([int]$m.Groups[3].Value -gt 0) { $false } else { $null }
+    return @{ Succeeded = $true; ExitCode = 0; Interlaced = $result; Field = $null }
+}
+
+function Test-QTGMCExtension([string]$Extension) {
+    $Extension -in '.mpg', '.mpeg', '.vob'
+}
+
+function Format-InterlaceStatus($Info, $Scan) {
+    if ($Scan) {
+        if (-not $Scan.Succeeded) { return "Unknown (idet failed, exit $($Scan.ExitCode))" }
+        if ($null -eq $Scan.Interlaced) { return 'Unknown (idet inconclusive)' }
+        if ($Scan.Interlaced) { return "Yes, $($Scan.Field) (idet)" }
+        return 'No (idet)'
+    }
+    switch ($Info.FieldOrder) {
+        'progressive' { return 'No (metadata)' }
+        { $_ -in 'tt','bb','tb','bt' } { return 'Yes (metadata)' }
+        default { return 'Unknown (not scanned)' }
+    }
 }
 
 function New-QTGMCAvs {
@@ -346,6 +395,7 @@ function Get-VideoInfo {
             DAR = if ($v['display_aspect_ratio']) { $v.display_aspect_ratio } else { 'N/A' }
             Bitrate = [double]$format['bit_rate']
             Duration = [math]::Max(0.0, [double]$format['duration'])
+            FieldOrder = $v['field_order']
             CudaCompatible = Test-NvdecInput $v
         }
     } catch {
@@ -424,8 +474,6 @@ function Show-LimitWidthMenu {
     }
 }
 
-$nvencAvailable = Test-H264NvencAvailable
-
 function Get-ActiveEncoder {
     return Resolve-VideoEncoder -Preference $encoderPreference -NvencAvailable $nvencAvailable
 }
@@ -466,32 +514,49 @@ function Get-QualityValue {
 # ===============================
 # FILE COLLECTION
 # ===============================
-try {
-    $plan = if ($QueuePlan) { $QueuePlan } else { Get-VideoBatch -Paths @($TargetPath) }
-} catch {
-    Write-Host $_.Exception.Message -ForegroundColor Red
-    exit 1
-}
-$files = $plan.Files
-if (-not $files.Count) { exit 1 }
-if ($null -eq $Completed) { $Completed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
-
-# The queue can start with an unreadable file. Leave it pending and preview the first usable one.
+# Only MPG/MPEG/VOB need an idet result to decide whether to use QTGMC.
+# Skip failed queue entries without carrying detection over to the next file.
 $previewIndex = 0
-if (-not $Batch) {
-    for (; $previewIndex -lt $files.Count; $previewIndex++) {
-        $first = $files[$previewIndex].FullName
-        $vi = Get-VideoInfo $first
-        if (-not $vi.Succeeded) {
-            Write-Host "$first  $($vi.Error)" -ForegroundColor Red
-            continue
-        }
-        $interlaceInfo = Get-InterlaceInfo $first
-        if ($interlaceInfo.Succeeded) { break }
-        Write-Host "$first  FFmpeg idet failed with exit code $($interlaceInfo.ExitCode)." -ForegroundColor Red
+$probeJob = $null
+try {
+    if (-not $Batch -and -not $SerialProbe) { $probeJob = Test-H264NvencAvailable -AsJob }
+    try {
+        $plan = if ($QueuePlan) { $QueuePlan } else { Get-VideoBatch -Paths @($TargetPath) }
+    } catch {
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        exit 1
     }
-    if ($previewIndex -eq $files.Count) { exit 1 }
-    $firstAvgMbps = if ($vi.Bitrate) { [math]::Round($vi.Bitrate / 1MB, 2) } else { 'N/A' }
+    $files = $plan.Files
+    if (-not $files.Count) { exit 1 }
+    if ($null -eq $Completed) { $Completed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
+
+    if (-not $Batch) {
+        for (; $previewIndex -lt $files.Count; $previewIndex++) {
+            $first = $files[$previewIndex].FullName
+            $vi = Get-VideoInfo $first
+            if (-not $vi.Succeeded) {
+                Write-Host "$first  $($vi.Error)" -ForegroundColor Red
+                continue
+            }
+            $interlaceInfo = $null
+            $autoScan = Test-QTGMCExtension $files[$previewIndex].Extension
+            if (-not $autoScan) { break }
+            Write-Host 'Checking for interlacing (up to 300 frames)...' -ForegroundColor Cyan
+            $interlaceInfo = Get-InterlaceInfo $first
+            if ($interlaceInfo.Succeeded) { break }
+            Write-Host "$first  FFmpeg idet failed with exit code $($interlaceInfo.ExitCode)." -ForegroundColor Red
+        }
+        if ($previewIndex -eq $files.Count) { exit 1 }
+        $firstAvgMbps = if ($vi.Bitrate) { [math]::Round($vi.Bitrate / 1MB, 2) } else { 'N/A' }
+    }
+
+    if ($probeJob) {
+        $nvencAvailable = $probeJob.Process.WaitForExit(5000) -and $probeJob.Process.ExitCode -eq 0
+    } else {
+        $nvencAvailable = Test-H264NvencAvailable
+    }
+} finally {
+    if ($probeJob) { Stop-NvencProbe $probeJob.Process }
 }
 
 function Get-ResizeDisplay {
@@ -506,7 +571,7 @@ function Print-IntroScreen {
     Write-LabelValue "File: " "$first"
     Write-LabelValue "Resolution: " "$($vi.Width)x$($vi.Height)"
     Write-LabelValue "Frame rate: " "$($vi.FPS) fps"
-    Write-LabelValue "Interlaced: " "$($interlaceInfo.Interlaced)"
+    Write-LabelValue "Interlaced: " (Format-InterlaceStatus $vi $interlaceInfo)
     Write-LabelValue "Avg bitrate: " "$firstAvgMbps Mbps"
 
     # === [NEW] AUDIO SYNC DISPLAY IN MENU ===
@@ -536,6 +601,10 @@ function Print-IntroScreen {
     Write-Host "Press " -ForegroundColor DarkGray -NoNewline
     Write-Host "NUMPAD [+]" -ForegroundColor Red -NoNewline
     Write-Host " to change settings" -ForegroundColor DarkGray
+    if (-not $autoScan) {
+        Write-Host "I" -ForegroundColor Cyan -NoNewline
+        Write-Host "  Check interlacing with idet (up to 300 frames, information only)" -ForegroundColor DarkGray
+    }
 
 }
 
@@ -714,11 +783,16 @@ function Show-SettingsMenu {
 
 
 if (-not $Batch) {
-    # Intro loop: ENTER = defaults, NUMPAD + = settings
+    # Intro loop: ENTER = defaults, NUMPAD + = settings, I = optional idet
     while ($true) {
         Print-IntroScreen
         $k = [Console]::ReadKey($true)
 
+        if (-not $autoScan -and $k.Key -eq [ConsoleKey]::I) {
+            Write-Host 'Checking for interlacing (up to 300 frames)...' -ForegroundColor Cyan
+            $interlaceInfo = Get-InterlaceInfo $first
+            continue
+        }
         if ($k.Key -eq [ConsoleKey]::Enter) {
             break
         }
@@ -798,10 +872,10 @@ function New-VideoPlan {
     }
     if (-not $Preview.Succeeded) { throw $Preview.Error }
     $vi = $Preview
-    $legacy = $f.Extension -in '.mpg', '.mpeg', '.vob'
+    $legacy = Test-QTGMCExtension $f.Extension
     if ($legacy -and -not $Detection) { $Detection = Get-InterlaceInfo $sourcePath }
     if ($Detection -and -not $Detection.Succeeded) { throw "FFmpeg idet failed with exit code $($Detection.ExitCode)." }
-    $interlace = if ($Detection) { $Detection.Interlaced } else { 'not scanned' }
+    $interlace = Format-InterlaceStatus $vi $Detection
     $mbps = [math]::Max(2.0, [math]::Floor($vi.Bitrate / 1MB))
     $avgMbps = if ($vi.Bitrate) { [math]::Round($vi.Bitrate / 1MB, 2) } else { 'N/A' }
     Write-Host (
@@ -929,11 +1003,13 @@ try {
         # Release either slot as soon as its render finishes. Drain both before
         # idet/QTGMC so a long analysis cannot delay an earlier checkpoint.
         $f = $files[$i]
-        if ($pending.Count) { Wait-VideoSlot -Drain:($f.Extension -in '.mpg','.mpeg','.vob') }
+        if ($pending.Count) { Wait-VideoSlot -Drain:(Test-QTGMCExtension $f.Extension) }
         Write-Host "[$($i + 1) / $($files.Count)] Encoding: $($f.Name)" -ForegroundColor Cyan
         try {
             if ($i -eq $previewIndex -and -not $Batch) {
-                $job = New-VideoPlan $f $vi $interlaceInfo
+                # A failed optional scan does not make a non-QTGMC file unencodable.
+                $detection = if ($interlaceInfo -and $interlaceInfo.Succeeded) { $interlaceInfo }
+                $job = New-VideoPlan $f $vi $detection
             } else {
                 $job = New-VideoPlan $f
             }

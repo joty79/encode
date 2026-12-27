@@ -269,6 +269,9 @@ $text = (Get-Frame @($bad, '-PreviewScreen', 'file', '-Glyphs', 'Unicode') | For
 Assert-That ($text -match 'CANNOT READ THIS FILE') 'Unreadable file gets a clear failure banner'
 $text = (Get-Frame @($OutputDirectory, '-PreviewScreen', 'loading', '-Glyphs', 'Unicode') | ForEach-Object { Get-Plain $_ }) -join "`n"
 Assert-That ($text -match 'reading 5' -and $text -match 'Reading') 'Before ffprobe answers, the list appears at once with a reading state'
+$text = (Get-Frame @($multi, '-PreviewScreen', 'loading', '-Glyphs', 'Unicode') | ForEach-Object { Get-Plain $_ }) -join "`n"
+Assert-That ($text -match 'multiple tracks\.mkv' -and $text -match 'Reading' -and $text -match 'Quit' -and
+    $text -notmatch 'Director commentary') 'Direct file has a usable Reading screen before metadata arrives'
 
 # ---- keys (the same handlers as the interactive loop) ---------------------------------------------------
 function Get-KeyFrame([string[]]$Keys, [string]$Target = $OutputDirectory, [string]$Screen = 'list') {

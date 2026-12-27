@@ -76,6 +76,16 @@ foreach ($codec in 'h264','hevc','vp9','av1') {
     $stream.Remove('field_order')
     Assert-Contract ((& $checkInput $stream) -eq ($codec -in 'vp9','av1')) "Unexpected handling of absent field order for $codec"
 }
+$display = Get-FunctionDefinition -Ast $videoScript.Ast -Name 'Format-InterlaceStatus'
+$showField = [scriptblock]::Create($display.Extent.Text + [Environment]::NewLine + 'Format-InterlaceStatus @{ FieldOrder = $args[0] } $args[1]')
+foreach ($order in $null,'unknown','') {
+    Assert-Contract ((& $showField $order $null) -eq 'Unknown (not scanned)') 'Absent field order must not imply progressive video.'
+}
+foreach ($order in 'tt','bb','tb','bt') {
+    Assert-Contract ((& $showField $order $null) -eq 'Yes (metadata)') 'Interlaced field metadata was ignored.'
+}
+Assert-Contract ((& $showField 'progressive' @{ Succeeded=$true; Interlaced=$null }) -eq 'Unknown (idet inconclusive)') 'Inconclusive idet is not a progressive verdict.'
+Assert-Contract ((& $showField 'progressive' @{ Succeeded=$true; Interlaced=$true; Field='BFF' }) -eq 'Yes, BFF (idet)') 'A manual scan must be distinguishable from metadata.'
 $queueScript = Get-ParsedScript -Path $queueRunnerPath
 $renderScript = Get-ParsedScript -Path (Join-Path $repoRoot 'Video\lib\VideoRender.ps1')
 
